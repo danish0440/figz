@@ -7,9 +7,7 @@ Nobody sees a draft until a maintainer publishes it.
 
 This is FigZ's copy of the shared [release playbook](release-playbook.md) (PhotoZ is the
 reference implementation). User-facing names say **FigZ**. Files, binaries and ids stay
-lowercase (`figz-<version>-<platform>-<arch>.<ext>`, `com.pintaz.figz`). The
-operational runbook (secrets, the `release` ruleset, runner group, promoting the draft) is
-craftrules `release/cut-a-release.md`.
+lowercase (`figz-<version>-<platform>-<arch>.<ext>`, `com.pintaz.figz`).
 
 ## FigZ's names
 
@@ -68,6 +66,22 @@ FIGZ_DEFAULT_SERVER=wss://design.example.org/ cargo build --release -p figz
 The release workflow leaves it unset. The public server's terms are in
 [`online-sharing-terms.md`](online-sharing-terms.md).
 
+## The default font
+
+New text starts in Inter (`figz_doc::DEFAULT_FONT`). A distribution whose users mostly write a
+script Inter lacks (Thai, say) can name another family with `FIGZ_DEFAULT_FONT` when building;
+unset or empty means Inter. Pick a family the build embeds from craft-fonts (the web build has no
+other fonts) or one its users have installed:
+
+```sh
+FIGZ_DEFAULT_FONT="Noto Sans Thai" cargo build --release -p figz
+```
+
+Files record each text's family, so the variable only changes what new text starts in: a file
+saved by one build keeps its fonts in a build with another default. Like any other family, it
+renders only where it is available (embedded or installed); elsewhere the text falls back to the
+faces that are. The release workflow leaves it unset.
+
 ## What gets built
 
 | Platform | Artifacts | Built on |
@@ -101,11 +115,17 @@ builds with `CRAFT_FONTS_DIR` and `CRAFT_FONTS_REQUIRED=1`, so releases embed it
 rather than ship without them. The browser has no system fonts, so a web build without craft-fonts
 can't draw text.
 `crates/text/build.rs` reads both `fonts/manifest.txt` and `fonts/latin-manifest.txt`, so the pin
-must be a commit that has the Latin manifest (today `4391305`, on craft-fonts'
-`pr/latin-presentation-fonts` branch; re-pin to `main` once that lands). That commit has no
-Noto Sans Georgian (craft-fonts' main has it but no Latin manifest), so desktop Georgian uses an
-installed font; re-pin when one commit has both (craft-fonts#42). The web build embeds only Inter,
-Noto Sans Georgian and the Archivo SemiBold wordmark, when the pin has them. Packages carry each embedded font's licence as `OFL-<family>.txt`
+must combine the Latin presentation catalog and the current core UI faces. Required web builds
+validate the emitted Inter Regular/SemiBold and Noto Sans Georgian Regular faces after filtering;
+a missing required face, style or asset fails the required web build. Excluded Adobe rows
+are skipped before resolving their asset paths.
+Native builds retain the permitted Latin presentation faces. Source Sans 3 and Source Serif 4
+are filtered on every target under FigZ's asset policy. The web build keeps its smaller
+allowlist: Inter, Noto Sans Georgian and Archivo SemiBold when supplied. A distribution whose
+users write another script adds the manifest families it needs, comma-separated, with
+`FIGZ_WEB_FONTS` (`FIGZ_WEB_FONTS="Noto Sans Thai" trunk build --release`); a named family
+the build doesn't embed gets a warning, and each one adds its size to the wasm, which must stay
+under the size gate in `packaging/web/package.sh`. Packages carry each embedded font's licence as `OFL-<family>.txt`
 (`copy_font_licences` in `packaging/env.sh`; `Contents/Resources/Licenses` in the macOS app).
 
 ### macOS
@@ -116,10 +136,19 @@ Noto Sans Georgian and the Archivo SemiBold wordmark, when the pin has them. Pac
 `Info.plist.in`). The `.icns` is generated at packaging time with `iconutil` from the committed
 `assets/app-icon/figz-<size>.png` (made by `cargo xtask icon`); it is never committed.
 Signing goes inside-out with the hardened runtime and a timestamp (empty entitlements), then the
-app is notarized and stapled, put on a DMG with an `Applications` link (`hdiutil makehybrid` +
-`convert`), and the DMG is signed, notarized and stapled. The CLI is signed with the same
-identity and notarized as a zip. `packaging/macos/verify.sh` checks the artifacts as shipped
-(strict with secrets, warnings without).
+app is notarized and stapled, put on a DMG with an `Applications` link (`hdiutil create -fs HFS+`,
+with retries for transient device contention), and the DMG is signed, notarized and stapled.
+The CLI is signed with the same identity and notarized as a zip. `packaging/macos/verify.sh` checks the artifacts as shipped
+(signature integrity is always required; Developer ID and notarization checks require secrets).
+Both scripts mount the finished DMG read-only, verify `FigZ.app` with `codesign --verify
+--deep --strict`, copy it out with `ditto`, and repeat the check. Notarized builds also validate
+the app's stapled ticket and Gatekeeper acceptance in both locations. The image is detached on
+success or failure; neither check repairs metadata. `makehybrid -hfs` is avoided because it adds
+FinderInfo to resources after signing (#387). `bash packaging/macos/dmg-test.sh` exercises this
+round trip with an ad-hoc signed fixture, rejects FinderInfo in either the image or installation
+copy, a missing app and a top-level app symlink, and checks mount cleanup. The release workflow runs it once
+in a separate `macOS DMG integrity` job, without signing secrets, before the shared release job.
+Local packaging runs only the real artifact checks, without repeating the fixture test.
 
 Locally (no certificates: ad-hoc signature, no notarization):
 
@@ -179,6 +208,8 @@ tar -xzf figz-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 `public_url = "./"`, output `dist/web`), fails if a `.wasm` exceeds 24 MiB, and zips the site
 with sample `_headers`/`.htaccess` and the hosting guide. The app uses WebGPU with a WebGL2
 fallback; `?webgl` forces WebGL2. 0.1.0: wasm 17.7 MiB raw, 6.7 MiB gzip, 4.4 MiB Brotli.
+`apps/figz-web/.cargo/config.toml` builds it with wasm SIMD (`+simd128`), which keeps the
+glyph rasterizer's scalar fallback out of the module.
 
 The wasm is built with the size-optimised `web-release` Cargo profile (`opt-level = "s"`, fat
 LTO, one codegen unit; `data-cargo-profile` in `apps/figz-web/index.html`) and then
@@ -195,7 +226,7 @@ never repo or org secrets. Names (identical in every app): `APPLE_CERTIFICATE`,
 `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
 `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`.
 Each is optional: a missing one gives an unsigned artifact and a `::warning::`. An org admin
-provisions the environment, ruleset and secrets with craftrules `release/signing-setup.md`, and
+provisions the environment, ruleset and secrets, and
 adds the repo to the org's Default runner group so `macos-15-xlarge` can pick up the job.
 
 ## Checks
