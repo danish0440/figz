@@ -69,18 +69,25 @@ impl Harness {
         s.execute("select.set", &json!({"ids": []})).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         s.live.install(Box::new(Mock(events.clone(), 0)));
-        let h = Harness { ctx: egui::Context::default(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0, events };
+        let h = Harness { ctx: crate::framework::headless_context(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0, events };
         (h, rect)
     }
 
-    /// One frame; the shapes it painted and the repaint delay it asked for.
-    pub(crate) fn frame(&mut self, events: Vec<Event>) -> (Vec<Shape>, Duration) {
+    /// One frame; everything it put out.
+    pub(crate) fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += 1.0 / 60.0;
         let input =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))), time: Some(self.time), events, ..Default::default() };
         let app = &mut self.app;
+        app.before_input(&self.ctx);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
         out.textures_delta.clear();
+        out
+    }
+
+    /// One frame; the shapes it painted and the repaint delay it asked for.
+    pub(crate) fn frame(&mut self, events: Vec<Event>) -> (Vec<Shape>, Duration) {
+        let out = self.frame_output(events);
         let delay = out.viewport_output.get(&ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
         (flat(&out.shapes), delay)
     }
@@ -114,6 +121,11 @@ impl Harness {
     /// Joined as Ada, with Hana (the host) already here.
     pub(crate) fn joined(&mut self) {
         self.app.session.execute("collab.join", &json!({"link": "figz://join?host=127.0.0.1:47900&file=f&token=t"})).unwrap();
+        self.welcome();
+    }
+
+    /// The host's welcome for the join started last: you are Ada, with Hana (the host) here.
+    pub(crate) fn welcome(&mut self) {
         let info = SessionInfo {
             role: Role::Guest,
             me: 2,
@@ -121,11 +133,13 @@ impl Harness {
             color: "#14AE5C".into(),
             file_name: "Shared".into(),
             pages: vec![],
-            link: String::new(),
+            link: "figz://join?host=127.0.0.1:47900&file=f&token=t".into(),
             url: String::new(),
             address: "127.0.0.1:47900".into(),
             network: false,
             access: figz_engine::live::Access::Edit,
+            view: None,
+            comment: None,
         };
         self.send(vec![LiveEvent::Welcome { info, peers: vec![Peer { client_id: 1, name: "Hana".into(), color: "#9747FF".into() }] }]);
     }
@@ -290,6 +304,8 @@ fn cursors_follow_pages_in_a_shared_document() {
     assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Hana left"));
 }
 
+/// Asserts clicking a peer's avatar follows that peer, and Escape or scrolling the canvas
+/// stops following.
 #[test]
 fn clicking_an_avatar_follows_and_escape_stops() {
     let (mut h, _) = Harness::new();
@@ -317,6 +333,7 @@ fn clicking_an_avatar_follows_and_escape_stops() {
     h.frame(vec![Event::PointerMoved(pos2(700.0, 500.0))]);
     h.frame(vec![Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
         delta: vec2(0.0, -40.0),
         phase: egui::TouchPhase::Move,
         modifiers: Default::default(),

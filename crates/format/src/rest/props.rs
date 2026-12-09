@@ -1,7 +1,10 @@
 //! Property mapping for the REST file JSON: JSON readers, enums, paints, effects, strokes,
 //! corners, constraints, auto layout, layout grids and export settings.
 
-use figz_doc::color::{BlendMode, Color, ColorStop, Gradient, GradientKind, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind};
+use figz_doc::color::{
+    BlendMode, Color, ColorStop, Gradient, GradientKind, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign, PatternPaint,
+    PatternTile,
+};
 use figz_doc::geom::Affine;
 use figz_doc::{
     AutoLayout, Blur, BlurType, CellAlign, ChildLayout, Constraints, ContentAlign, CrossAlign, Effect, EffectKind, ExportFormat, ExportSetting,
@@ -13,7 +16,7 @@ use serde_json::Value;
 use super::Ctx;
 
 /// Largest width/height/stroke/radius/spacing value taken from the file.
-pub(super) const MAX_SIZE: f64 = 1e6;
+pub(crate) const MAX_SIZE: f64 = 1e6;
 /// Largest coordinate taken from the file.
 pub(super) const MAX_COORD: f64 = 1e7;
 /// Most entries read from any one list (paints, effects, dashes, grids…).
@@ -123,10 +126,13 @@ pub(super) fn paints(cx: &mut Ctx, v: &Value, k: &str) -> Option<Vec<Paint>> {
 fn paint(cx: &mut Ctx, p: &Value) -> Option<Paint> {
     let ty = text(p, "type")?;
     let mut opacity = num(p, "opacity").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+    // The colour's alpha goes into the opacity as for a typed colour (`Paint::solid`).
+    let mut color_alpha = 1.0;
     let kind = match ty {
         "SOLID" => {
             let c = p.get("color").and_then(color).unwrap_or(Color::BLACK);
             opacity *= c.a;
+            color_alpha = c.a;
             PaintKind::Solid { color: c.with_alpha(1.0) }
         }
         "GRADIENT_LINEAR" => PaintKind::Gradient(gradient(GradientKind::Linear, p)),
@@ -134,12 +140,13 @@ fn paint(cx: &mut Ctx, p: &Value) -> Option<Paint> {
         "GRADIENT_ANGULAR" => PaintKind::Gradient(gradient(GradientKind::Angular, p)),
         "GRADIENT_DIAMOND" => PaintKind::Gradient(gradient(GradientKind::Diamond, p)),
         "IMAGE" => PaintKind::Image(image(cx, p)),
+        "PATTERN" => PaintKind::Pattern(pattern(cx, p)?),
         other => {
             cx.warn(format!("{} paints are not supported and were skipped", clip_str(other)));
             return None;
         }
     };
-    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p) })
+    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha })
 }
 
 /// Gradient handles are already in the node's unit box (start, end, width), like ours.
@@ -213,7 +220,35 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
             highlights: filter("highlights"),
             shadows: filter("shadows"),
         },
+        video: Default::default(),
     }
+}
+
+/// A pattern paint. Until every layer is imported its `source` is its place in
+/// `cx.pattern_sources`, which holds the REST id of the layer it tiles; [`Ctx::link_patterns`]
+/// then points it at that layer.
+fn pattern(cx: &mut Ctx, p: &Value) -> Option<PatternPaint> {
+    let Some(source) = text(p, "sourceNodeId") else {
+        cx.warn("pattern paints without a source layer were skipped");
+        return None;
+    };
+    let mut pattern = PatternPaint::new(cx.pattern_sources.len() as u64);
+    cx.pattern_sources.push(source.to_string());
+    pattern.tile = match text(p, "tileType") {
+        Some("HORIZONTAL_HEXAGONAL") => PatternTile::HorizontalHex,
+        Some("VERTICAL_HEXAGONAL") => PatternTile::VerticalHex,
+        _ => PatternTile::Grid,
+    };
+    let (lo, hi) = PatternPaint::SCALE_RANGE;
+    pattern.scale = num(p, "scalingFactor").map_or(1.0, |s| s.clamp(lo, hi));
+    let gap = |k: &str| p.get("spacing").and_then(|g| num(g, k)).map_or(0.0, |v| v.clamp(0.0, PatternPaint::MAX_SPACING));
+    pattern.spacing = (gap("x"), gap("y"));
+    pattern.align = match text(p, "horizontalAlignment") {
+        Some("CENTER") => PatternAlign::Center,
+        Some("END") => PatternAlign::End,
+        _ => PatternAlign::Start,
+    };
+    Some(pattern)
 }
 
 // ---- effects ----
@@ -376,18 +411,22 @@ pub(super) fn stroke_props(v: &Value, sp: &mut StrokeProps) {
     }
 }
 
-/// `[tl, tr, br, bl]` radii and smoothing, when the node sets them.
-pub(super) fn corners(v: &Value, radii: &mut [f64; 4], smoothing: &mut f64) {
+/// `[tl, tr, br, bl]` radii, smoothing and (FigZ's own `cornerStyle`, which `.sketch` import
+/// writes) the corner style, when the node sets them.
+pub(super) fn corners(v: &Value, c: &mut figz_doc::Corners) {
     if let Some(r) = len(v, "cornerRadius") {
-        *radii = [r; 4];
+        c.radii = [r; 4];
     }
     let each: Vec<f64> =
         list(v, "rectangleCornerRadii").iter().filter_map(Value::as_f64).filter(|r| r.is_finite()).map(|r| r.clamp(0.0, MAX_SIZE)).collect();
-    if let [a, b, c, d] = each.as_slice() {
-        *radii = [*a, *b, *c, *d];
+    if let [a, b, c_, d] = each.as_slice() {
+        c.radii = [*a, *b, *c_, *d];
     }
     if let Some(s) = num(v, "cornerSmoothing") {
-        *smoothing = s.clamp(0.0, 1.0);
+        c.smoothing = s.clamp(0.0, 1.0);
+    }
+    if let Some(style) = v.get("cornerStyle").and_then(|s| serde_json::from_value(s.clone()).ok()) {
+        c.style = style;
     }
 }
 
@@ -554,8 +593,9 @@ pub(super) fn child_layout(v: &Value, own: Option<LayoutMode>, parent_mode: Opti
     let mut cl = ChildLayout::default();
     let horizontal_main = |m: LayoutMode| m != LayoutMode::Vertical;
     // Legacy fields first, the explicit per-axis sizing wins.
-    // A text's resize mode is its sizing: auto width hugs both axes, auto height its height.
-    if text(v, "type") == Some("TEXT") && v.get("style").and_then(|s| text(s, "textTruncation")) != Some("ENDING") {
+    // A text's resize mode is its sizing: auto width hugs both axes, auto height its height (with
+    // truncation on too, up to its line limit).
+    if text(v, "type") == Some("TEXT") {
         match v.get("style").and_then(|s| text(s, "textAutoResize")) {
             Some("WIDTH_AND_HEIGHT") => (cl.sizing_h, cl.sizing_v) = (Sizing::Hug, Sizing::Hug),
             Some("HEIGHT") => cl.sizing_v = Sizing::Hug,
