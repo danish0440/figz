@@ -1,0 +1,30 @@
+# figz-server with Docker Compose; setup in docs/server.md ("With Docker Compose"). From this
+# directory, with a TLS reverse proxy on this machine in front of port 47900:
+#
+#   echo FIGZ_SERVER_PUBLIC_URL=wss://figz.example.com/ > .env
+#   docker compose up -d --build
+#   docker compose exec figz-server figz-server --config /etc/figz-server/server.toml key
+#
+# .env holds the settings, one FIGZ_SERVER_* variable a line (docs/server.md, "Configuration");
+# upgrades read it again.
+# The image's health check asks the server for /healthz.
+services:
+  figz-server:
+    build:
+      context: ../..
+      dockerfile: packaging/server/Dockerfile
+    image: figz-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Where the proxy's connections come from (the containers' address range), so the limits
+      # per address count the people behind it.
+      FIGZ_SERVER_TRUSTED_PROXY: ${FIGZ_SERVER_TRUSTED_PROXY:-172.16.0.0/12}
+    # Loopback only: ports Docker publishes bypass the firewall, so the proxy is the way in.
+    ports:
+      - "127.0.0.1:47900:47900"
+    volumes:
+      - figz-data:/data
+
+volumes:
+  figz-data:

@@ -74,7 +74,7 @@ fn columns_follow_the_width() {
 
 fn shown(path: &str, modified: Option<u64>, created: Option<u64>) -> Shown {
     let stat = Some(Stat { exists: modified.is_some(), modified, created });
-    Shown { path: path.into(), name: Path::new(path).file_stem().unwrap().to_string_lossy().into(), stat }
+    Shown { path: path.into(), name: Path::new(path).file_stem().unwrap().to_string_lossy().into(), stat, kind: Default::default() }
 }
 
 #[test]
@@ -115,6 +115,8 @@ fn view_and_sort_are_kept_in_the_preferences_and_come_back() {
     assert_eq!((View::of(&old), Sort::of(&old)), (View::Grid, Sort::default()));
     let junk: Prefs = serde_json::from_value(json!({"home_views": {"recents": "tiles"}, "home_sort": "size"})).unwrap();
     assert_eq!((View::of(&junk), Sort::of(&junk)), (View::Grid, Sort::default()));
+    let bad_order: Prefs = serde_json::from_value(json!({"home_sort": "name", "home_order": "junk"})).unwrap();
+    assert_eq!(Sort::of(&bad_order), Sort { key: SortKey::Name, descending: false });
 }
 
 /// What the services were asked to do.
@@ -334,6 +336,36 @@ fn a_click_selects_a_double_click_opens() {
     double_click(&mut u, at);
     assert!(!u.app.ui.home, "a double-click opens");
     assert_eq!(u.app.session.ds().unwrap().path.as_deref(), Some(paths[0].as_str()));
+}
+
+#[test]
+fn a_dark_accent_on_the_dark_theme_still_shows_the_selected_card() {
+    // The accent is the dark panel's own colour: the border must still stand out from the card.
+    let (mut u, _, _) = home("dark_accent");
+    u.app.session.prefs.theme = "dark".into();
+    u.app.session.execute("pref.accentColor", &serde_json::json!({"color": "#2C2C2C"})).unwrap();
+    let s = settle(&mut u);
+    let at = text_center(&s, "pic");
+    click(&mut u, at);
+    assert_eq!(file(&recents(&u), "pic")["selected"], true);
+    let s = settle(&mut u);
+    let t = crate::theme::Tokens::get(&u.ctx);
+    assert!(t.dark && t.accent == egui::Color32::from_rgb(0x2C, 0x2C, 0x2C));
+    let borders: Vec<egui::Color32> = s
+        .iter()
+        .filter_map(|s| match s {
+            // The selection border, and the focus ring of the card the keyboard is on.
+            Shape::Rect(r) if r.stroke.width == 2.0 => Some(r.stroke.color),
+            _ => None,
+        })
+        .collect();
+    assert!(!borders.is_empty(), "the selected card draws its 2-point border");
+    for b in borders {
+        for ground in [t.panel, t.hover] {
+            let ratio = crate::theme::ratio(b, ground);
+            assert!(ratio >= 3.0, "the selection border {b:?} on the card {ground:?} is {ratio:.2}:1");
+        }
+    }
 }
 
 #[test]
