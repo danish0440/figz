@@ -22,6 +22,10 @@ fn link(id: u64) -> Kv<'static> {
     object(vec![("guid", guid(id))])
 }
 
+fn detached() -> Kv<'static> {
+    object(vec![("guid", object(vec![("sessionID", Kv::Uint(NO_STYLE)), ("localID", Kv::Uint(NO_STYLE))]))])
+}
+
 fn node(id: u64, ty: &'static str, name: &str, parent: Option<u64>, mut more: Fields) -> Kv<'static> {
     let mut fields = vec![("guid", guid(id)), ("type", Kv::Enum(ty)), ("name", Kv::Str(name.into()))];
     if let Some(parent) = parent {
@@ -39,11 +43,14 @@ fn chars(text: &str) -> Kv<'static> {
     object(vec![("characters", Kv::Str(text.into()))])
 }
 
+fn message(nodes: Vec<Kv<'static>>) -> Kv<'static> {
+    let base = vec![node(1, "DOCUMENT", "Document", None, vec![]), node(2, "CANVAS", "Page", Some(1), vec![])];
+    object(vec![("nodeChanges", Kv::Array(base.into_iter().chain(nodes).collect()))])
+}
+
 /// The REST JSON of a page holding `nodes`.
 fn rest(nodes: Vec<Kv<'static>>) -> Value {
-    let base = vec![node(1, "DOCUMENT", "Document", None, vec![]), node(2, "CANVAS", "Page", Some(1), vec![])];
-    let message = object(vec![("nodeChanges", Kv::Array(base.into_iter().chain(nodes).collect()))]);
-    super::map::to_rest(&message, "Synthetic text", crate::rest::MAX_NODES).0
+    super::map::to_rest(&message(nodes), "Synthetic text", crate::rest::MAX_NODES).0
 }
 
 fn import(value: &Value) -> Document {
@@ -85,7 +92,7 @@ fn seen(doc: &Document) -> Seen {
     assert_eq!((text.style.font_family.as_str(), text.style.font_size), ("Inter", 20.0));
     let linked = doc.style(label.styles.text.as_deref().unwrap()).unwrap();
     assert_eq!(linked.name, "Shared");
-    let StyleKind::Text { style } = &linked.kind else { panic!("the linked definition must stay a text style") };
+    let StyleKind::Text { style, .. } = &linked.kind else { panic!("the linked definition must stay a text style") };
     Seen {
         case: text.style.case,
         decoration: text.style.decoration,
@@ -169,7 +176,7 @@ fn an_instance_override_beats_the_shared_style_and_a_detach_unlinks_it() {
             vec![
                 ("fontName", font("Roboto")),
                 ("fontSize", Kv::Float(40.0)),
-                ("styleIdForText", object(vec![("guid", object(vec![("sessionID", Kv::Uint(NO_STYLE)), ("localID", Kv::Uint(NO_STYLE))]))])),
+                ("styleIdForText", detached()),
                 ("inheritTextStyleID", guid(10)),
                 ("textData", chars("ab")),
             ],
@@ -180,6 +187,251 @@ fn an_instance_override_beats_the_shared_style_and_a_detach_unlinks_it() {
     let detached = find(&value["document"], "Detached").unwrap();
     assert!(detached["styles"].get("text").is_none(), "{}", detached["styles"]);
     assert_eq!(detached["style"]["fontSize"].as_f64(), Some(40.0));
+}
+
+#[test]
+fn mixed_heading_ranges_keep_their_text_styles_sizes_line_heights_and_fills() {
+    let heading = |id, name, size| {
+        node(
+            id,
+            "TEXT",
+            name,
+            Some(2),
+            vec![
+                ("styleType", Kv::Enum("TEXT")),
+                ("fontSize", Kv::Float(size)),
+                ("lineHeight", object(vec![("units", Kv::Enum("PERCENT")), ("value", Kv::Float(150.0))])),
+            ],
+        )
+    };
+    let fill = |id, name, r, g, b| {
+        node(
+            id,
+            "RECTANGLE",
+            name,
+            Some(2),
+            vec![("styleType", Kv::Enum("FILL")), ("fillPaints", Kv::Array(vec![super::tests::solid(r / 255.0, g / 255.0, b / 255.0)]))],
+        )
+    };
+    let row = |id, heading, fill| {
+        object(vec![
+            ("styleID", Kv::Uint(id)),
+            ("styleIdForText", link(heading)),
+            ("styleIdForFill", link(fill)),
+            ("fillPaints", Kv::Array(vec![super::tests::solid(0.0, 0.0, 0.0)])),
+        ])
+    };
+    let layer = node(
+        14,
+        "TEXT",
+        "Count",
+        Some(2),
+        vec![
+            ("fontSize", Kv::Float(39.1)),
+            ("size", super::tests::xy(240.0, 96.0)),
+            ("fillPaints", Kv::Array(vec![super::tests::solid(29.0 / 255.0, 45.0 / 255.0, 68.0 / 255.0)])),
+            (
+                "textData",
+                object(vec![
+                    ("characters", Kv::Str("55万件超".into())),
+                    ("characterStyleIDs", Kv::Array([1, 1, 2, 3, 3].map(Kv::Uint).to_vec())),
+                    ("styleOverrideTable", Kv::Array(vec![row(1, 10, 12), row(2, 11, 12), row(3, 11, 13)])),
+                ]),
+            ),
+        ],
+    );
+    let msg = message(vec![
+        heading(10, "見出し_64", 64.0),
+        heading(11, "見出し_32", 32.0),
+        fill(12, "Orange", 228.0, 112.0, 13.0),
+        fill(13, "Dark", 43.0, 54.0, 49.0),
+        layer,
+    ]);
+    let bytes = super::pack_canvas(super::EXPORT_SCHEMA, &msg).unwrap();
+    let (doc, warnings) = super::import(&bytes, "Ranges").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let n = doc.nodes().find(|n| n.name == "Count").unwrap();
+    let t = n.kind.text().unwrap();
+    let spans: Vec<_> = t
+        .spans()
+        .into_iter()
+        .map(|(a, b, s)| {
+            assert_eq!(s.line_height, figz_doc::LineHeight::Percent(150.0));
+            let name = &doc.style(s.style_id.as_deref().unwrap()).unwrap().name;
+            let color = s.fills.as_ref().unwrap()[0].solid_color().unwrap().to_hex();
+            (a, b, s.font_size, name.as_str(), color)
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [(0, 2, 64.0, "見出し_64", "E4700D".into()), (2, 3, 32.0, "見出し_32", "E4700D".into()), (3, 5, 32.0, "見出し_32", "2B3631".into())]
+    );
+    assert!(n.styles.text.is_none());
+}
+
+/// A link naming a library style by its asset `key` and `version` instead of a guid.
+fn asset_link(key: &str, version: &str) -> Kv<'static> {
+    object(vec![("assetRef", object(vec![("key", Kv::Str(key.into())), ("version", Kv::Str(version.into()))]))])
+}
+
+/// The file's copy of library text style "Heading" (Inter 24, asset `lib-heading` version 3).
+fn library_heading() -> Kv<'static> {
+    node(
+        10,
+        "TEXT",
+        "Heading",
+        Some(2),
+        vec![
+            ("styleType", Kv::Enum("TEXT")),
+            ("key", Kv::Str("lib-heading".into())),
+            ("version", Kv::Str("3".into())),
+            ("fontName", font("Inter")),
+            ("fontSize", Kv::Float(24.0)),
+        ],
+    )
+}
+
+/// An override row for the layer at `path` (guids) with `fields`.
+fn row(path: &[u64], mut fields: Fields) -> Kv<'static> {
+    let mut all = vec![("guidPath", object(vec![("guids", Kv::Array(path.iter().map(|g| guid(*g)).collect()))]))];
+    all.append(&mut fields);
+    object(all)
+}
+
+fn instance(id: u64, name: &str, parent: u64, main: u64, rows: Vec<Kv<'static>>) -> Kv<'static> {
+    node(id, "INSTANCE", name, Some(parent), vec![("symbolData", object(vec![("symbolID", guid(main)), ("symbolOverrides", Kv::Array(rows))]))])
+}
+
+#[test]
+fn a_library_text_style_linked_by_asset_key_is_resolved() {
+    let layer = vec![
+        ("fontName", font("Stale copy")),
+        ("fontSize", Kv::Float(40.0)),
+        ("styleIdForText", asset_link("lib-heading", "3")),
+        ("textData", chars("Hi")),
+    ];
+    let doc = import(&rest(vec![library_heading(), node(11, "TEXT", "Label", Some(2), layer)]));
+    let label = doc.nodes().find(|n| n.name == "Label").unwrap();
+    assert_eq!(doc.style(label.styles.text.as_deref().unwrap()).unwrap().name, "Heading");
+    let text = label.kind.text().unwrap();
+    assert_eq!((text.style.font_family.as_str(), text.style.font_size), ("Inter", 24.0), "the style beats the stale copy");
+    // A version the file holds no copy of names nothing: the layer keeps its own values, unlinked.
+    let layer = vec![
+        ("fontName", font("Roboto")),
+        ("fontSize", Kv::Float(40.0)),
+        ("styleIdForText", asset_link("lib-heading", "9")),
+        ("textData", chars("Hi")),
+    ];
+    let value = rest(vec![library_heading(), node(11, "TEXT", "Label", Some(2), layer)]);
+    let label = find(&value["document"], "Label").unwrap();
+    assert!(label["styles"].get("text").is_none(), "{}", label["styles"]);
+    assert_eq!(label["style"]["fontSize"].as_f64(), Some(40.0));
+}
+
+#[test]
+fn range_links_inherit_relink_and_detach_independently_of_the_layer() {
+    let body = node(11, "TEXT", "Body", Some(2), vec![("styleType", Kv::Enum("TEXT")), ("fontSize", Kv::Float(12.0))]);
+    let rows = vec![
+        object(vec![("styleID", Kv::Uint(1)), ("styleIdForText", asset_link("lib-heading", "3")), ("fontSize", Kv::Float(30.0))]),
+        object(vec![("styleID", Kv::Uint(2)), ("styleIdForText", detached()), ("inheritTextStyleID", guid(10))]),
+    ];
+    let layer = node(
+        12,
+        "TEXT",
+        "Label",
+        Some(2),
+        vec![
+            ("styleIdForText", link(11)),
+            (
+                "textData",
+                object(vec![
+                    ("characters", Kv::Str("A😀BC".into())),
+                    ("characterStyleIDs", Kv::Array([0, 1, 1, 2].map(Kv::Uint).to_vec())),
+                    ("styleOverrideTable", Kv::Array(rows)),
+                ]),
+            ),
+        ],
+    );
+    let doc = import(&rest(vec![library_heading(), body, layer]));
+    let n = doc.nodes().find(|n| n.name == "Label").unwrap();
+    assert!(n.styles.text.is_none());
+    let t = n.kind.text().unwrap();
+    let styles: Vec<_> = (0..t.char_count()).map(|i| (t.style_at(i).style_id.as_deref(), t.style_at(i).font_size)).collect();
+    assert_eq!(styles, [(Some("9:11"), 12.0), (Some("9:10"), 30.0), (None, 12.0), (Some("9:11"), 12.0)]);
+}
+
+#[test]
+fn scaled_instances_use_the_links_from_their_own_text_data() {
+    let data = |style| {
+        object(vec![
+            ("characters", Kv::Str("AB".into())),
+            ("characterStyleIDs", Kv::Array(vec![Kv::Uint(0), Kv::Uint(1)])),
+            ("styleOverrideTable", Kv::Array(vec![object(vec![("styleID", Kv::Uint(1)), ("styleIdForText", link(style))])])),
+        ])
+    };
+    let scaled =
+        node(30, "INSTANCE", "Double", Some(2), vec![("symbolData", object(vec![("symbolID", guid(20)), ("uniformScaleFactor", Kv::Float(2.0))]))]);
+    let value = rest(vec![
+        library_heading(),
+        node(11, "TEXT", "Body", Some(2), vec![("styleType", Kv::Enum("TEXT")), ("fontSize", Kv::Float(14.0))]),
+        node(20, "SYMBOL", "Main", Some(2), vec![]),
+        node(21, "TEXT", "Label", Some(20), vec![("textData", data(10))]),
+        scaled,
+        instance(31, "Replaced", 2, 20, vec![row(&[21], vec![("textData", data(11))])]),
+    ]);
+    let doc = import(&value);
+    for (name, id, size) in [("Main", "9:10", 24.0), ("Double", "9:10", 48.0), ("Replaced", "9:11", 14.0)] {
+        let parent = doc.nodes().find(|n| n.name == name).unwrap();
+        let t = parent.children.iter().find_map(|&id| doc.node(id)?.kind.text()).unwrap();
+        assert_eq!((t.style_at(1).style_id.as_deref(), t.style_at(1).font_size), (Some(id), size), "{name}");
+    }
+}
+
+#[test]
+fn a_library_text_style_an_instance_links_beats_the_copies_below_it_and_outer_overrides_beat_it() {
+    let value = rest(vec![
+        library_heading(),
+        node(11, "TEXT", "Body", Some(2), vec![("styleType", Kv::Enum("TEXT")), ("fontName", font("Inter")), ("fontSize", Kv::Float(14.0))]),
+        node(20, "SYMBOL", "Main", Some(2), vec![]),
+        node(
+            21,
+            "TEXT",
+            "Label",
+            Some(20),
+            vec![("fontName", font("Inter")), ("fontSize", Kv::Float(14.0)), ("styleIdForText", link(11)), ("textData", chars("Hi"))],
+        ),
+        // The instance relinks the label to the library style; its row keeps a stale copy (40).
+        instance(30, "Linked", 2, 20, vec![row(&[21], vec![("styleIdForText", asset_link("lib-heading", "3")), ("fontSize", Kv::Float(40.0))])]),
+        node(40, "SYMBOL", "Card", Some(2), vec![]),
+        instance(41, "Nested", 40, 20, vec![row(&[21], vec![("styleIdForText", asset_link("lib-heading", "3")), ("fontSize", Kv::Float(40.0))])]),
+        // An instance of the card sets the size on top of the nested instance's style.
+        instance(50, "Outer", 2, 40, vec![row(&[41, 21], vec![("fontSize", Kv::Float(30.0))])]),
+    ]);
+    let linked = find(find(&value["document"], "Linked").unwrap(), "Label").unwrap();
+    assert_eq!(linked["styles"]["text"], "9:10");
+    assert_eq!(linked["style"]["fontSize"].as_f64(), Some(24.0), "the linked style beats the copies below it");
+    let outer = find(find(&value["document"], "Outer").unwrap(), "Label").unwrap();
+    assert_eq!(outer["styles"]["text"], "9:10");
+    assert_eq!(outer["style"]["fontSize"].as_f64(), Some(30.0), "an override above the link is kept");
+}
+
+#[test]
+fn a_row_restating_a_nested_level_loses_to_the_instances_own_row() {
+    let label = vec![("fontName", font("Inter")), ("fontSize", Kv::Float(14.0)), ("textData", chars("Hi"))];
+    let value = rest(vec![
+        node(20, "SYMBOL", "Main", Some(2), vec![]),
+        node(21, "TEXT", "Label", Some(20), label),
+        // The own row comes first on the wire; the restated nested-level row after it.
+        instance(
+            30,
+            "Inst",
+            2,
+            20,
+            vec![row(&[21], vec![("fontSize", Kv::Float(30.0))]), row(&[21], vec![("fontSize", Kv::Float(12.0)), ("overrideLevel", Kv::Int(1))])],
+        ),
+    ]);
+    let label = find(find(&value["document"], "Inst").unwrap(), "Label").unwrap();
+    assert_eq!(label["style"]["fontSize"].as_f64(), Some(30.0));
 }
 
 #[test]
