@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 
 use super::*;
-use crate::{add_image, load_bytes, save_bytes};
+use crate::{add_image, load_bytes, read_member, save_bytes};
 use figz_doc::color::{ImageScaleMode, Paint};
 use figz_doc::{Document, LibraryAsset, NodeKind};
 
@@ -19,7 +19,17 @@ fn png() -> Vec<u8> {
 fn published() -> (Document, figz_doc::NodeId, String) {
     let mut d = Document::new("Kit");
     let p = d.first_page().unwrap();
-    let tile = d.create(p, NodeKind::Component { description: String::new(), props: Default::default() }, "Tile", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let tile = d
+        .create(
+            p,
+            NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() },
+            "Tile",
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
     let (hash, _, _) = add_image(&mut d, png()).unwrap();
     d.get_mut(tile).unwrap().fills = vec![Paint::image(hash.clone(), ImageScaleMode::Fill)];
     let snap = d.clone();
@@ -71,7 +81,7 @@ fn replace_member(zip_bytes: &[u8], name: &str, bytes: Option<&[u8]>) -> Vec<u8>
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for i in 0..src.len() {
         let mut f = src.by_index(i).unwrap();
-        let n = f.name().to_string();
+        let n = f.name().expect("ZIP member name").to_string();
         let mut data = Vec::new();
         f.read_to_end(&mut data).unwrap();
         let data = if n == name { bytes.map(<[u8]>::to_vec) } else { Some(data) };
@@ -140,4 +150,13 @@ fn library_survives_a_save_with_versions() {
     let again = crate::save_bytes_with_versions(&loaded.doc, None, &loaded.versions).unwrap();
     assert_eq!(read_library(std::io::Cursor::new(&again)).unwrap().unwrap().manifest, lib.manifest);
     assert_eq!(crate::load_bytes_with_versions(&again).unwrap().versions.len(), 1);
+}
+
+#[test]
+fn a_library_image_that_does_not_hash_to_its_key_is_left_out() {
+    let (d, _, hash) = published();
+    let bytes = save_bytes(&d, None).unwrap();
+    let swapped = replace_member(&bytes, &format!("library/images/{hash}"), Some(b"other bytes"));
+    let lib = read_library(std::io::Cursor::new(&swapped)).unwrap().unwrap();
+    assert!(!lib.doc.images.contains_key(&hash), "bytes that don't hash to the key aren't kept under it");
 }
