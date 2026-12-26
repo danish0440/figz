@@ -1,0 +1,465 @@
+//! The selection overlay's geometry and the Design panel's values are kept for the frames that
+//! show the same (#1571), made again on every input they show (an edit, the selection, zoom, pan,
+//! the canvas's place, the theme's overlay green), and the same as when made afresh; what they
+//! don't keep (the hover and drop-target highlight) shows on the next frame.
+
+use std::sync::Arc;
+
+use egui::{Color32, Context, LayerId, Painter, Rect, pos2, vec2};
+use figz_doc::NodeId;
+use figz_engine::Session;
+use serde_json::{Value, json};
+
+use super::overlays::{SelectionGeometry, overlays, selection_geometry};
+use crate::theme::{Tokens, set_canvas_page};
+use crate::{FigApp, NoServices};
+use figz_engine::tools::{PointerEvent, PointerKind};
+
+fn id(v: Value) -> NodeId {
+    NodeId(v["id"].as_u64().unwrap())
+}
+
+/// Three rectangles (the middle one rounded, outlined along its corners) selected, and a fourth
+/// that isn't, on a light page.
+fn setup() -> (FigApp, Context, Vec<NodeId>) {
+    let mut s = Session::new();
+    let mut ids = Vec::new();
+    for x in [0, 80, 160, 240] {
+        ids.push(id(s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 50, "height": 50})).unwrap()));
+    }
+    let radii = json!({"topLeftRadius": 12, "topRightRadius": 12, "bottomRightRadius": 12, "bottomLeftRadius": 12});
+    s.execute("node.set", &json!({"id": ids[1], "props": radii})).unwrap();
+    s.execute("select.set", &json!({"ids": ids[..3]})).unwrap();
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    app.canvas.rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+    let ctx = Context::default();
+    set_canvas_page(&ctx, Color32::WHITE);
+    (app, ctx, ids)
+}
+
+fn geometry(app: &FigApp, ctx: &Context) -> SelectionGeometry {
+    let ds = app.session.ds().unwrap();
+    selection_geometry(app, &Painter::new(ctx.clone(), LayerId::background(), Rect::EVERYTHING), &ds.doc.clone(), &ds.selection.clone())
+}
+
+/// The geometry made with nothing kept, on a page of colour `page`.
+fn fresh(app: &FigApp, page: Color32) -> SelectionGeometry {
+    let ctx = Context::default();
+    set_canvas_page(&ctx, page);
+    geometry(app, &ctx)
+}
+
+fn kept(a: &SelectionGeometry, b: &SelectionGeometry) -> bool {
+    Arc::ptr_eq(&a.outlines, &b.outlines)
+}
+
+#[test]
+fn an_unchanged_frame_reuses_the_selection_geometry() {
+    let (app, ctx, _) = setup();
+    let first = geometry(&app, &ctx);
+    assert_eq!(first.outlines.len(), 3);
+    assert!(kept(&first, &geometry(&app, &ctx)));
+    assert_eq!(first, fresh(&app, Color32::WHITE));
+}
+
+#[test]
+fn a_kept_value_does_not_keep_its_document_alive() {
+    let (app, ctx, _) = setup();
+    let doc = app.session.ds().unwrap().doc.clone();
+    let holders = Arc::strong_count(&doc);
+    geometry(&app, &ctx);
+    assert_eq!(Arc::strong_count(&doc), holders);
+}
+
+type Change = Box<dyn Fn(&mut FigApp, &Context)>;
+
+#[test]
+fn every_input_the_geometry_shows_makes_it_again() {
+    let (mut app, ctx, ids) = setup();
+    let (a, b) = (ids[0], ids[1]);
+    let changes: Vec<(&str, Change)> = vec![
+        (
+            "an edit",
+            Box::new(move |app: &mut FigApp, _: &Context| {
+                app.set_props(&[b], json!({"x": 90}));
+            }),
+        ),
+        (
+            "the selection",
+            Box::new(move |app: &mut FigApp, _: &Context| {
+                app.session.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+            }),
+        ),
+        ("zoom", Box::new(|app: &mut FigApp, _: &Context| app.session.ds_mut().unwrap().view.zoom *= 2.0)),
+        ("pan", Box::new(|app: &mut FigApp, _: &Context| app.session.ds_mut().unwrap().view.cx += 30.0)),
+        ("the canvas moving", Box::new(|app: &mut FigApp, _: &Context| app.canvas.rect = app.canvas.rect.translate(vec2(40.0, 0.0)))),
+        ("the theme", Box::new(|_: &mut FigApp, ctx: &Context| set_canvas_page(ctx, Color32::BLACK))),
+    ];
+    let mut page = Color32::WHITE;
+    for (what, change) in changes {
+        let before = geometry(&app, &ctx);
+        change(&mut app, &ctx);
+        if what == "the theme" {
+            page = Color32::BLACK;
+            assert_ne!(crate::theme::canvas_accent(&ctx), before.col, "a dark page takes the other green");
+        }
+        let after = geometry(&app, &ctx);
+        assert!(!kept(&before, &after), "{what}");
+        assert_ne!(before, after, "{what}");
+        assert_eq!(after, fresh(&app, page), "{what}: as if nothing were kept");
+        assert!(kept(&after, &geometry(&app, &ctx)), "{what}: kept again");
+    }
+}
+
+/// How many shapes one frame of the canvas overlays draws.
+pub(super) fn drawn(app: &FigApp, ctx: &Context) -> usize {
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        overlays(app, &ui.ctx().layer_painter(LayerId::background()), &Tokens::light());
+    });
+    out.textures_delta.clear();
+    out.shapes.len()
+}
+
+#[test]
+fn the_hover_and_drop_highlights_show_over_kept_geometry() {
+    let (mut app, ctx, ids) = setup();
+    let other = ids[3];
+    let plain = drawn(&app, &ctx);
+    let first = geometry(&app, &ctx);
+    app.session.ds_mut().unwrap().hover = Some(other);
+    assert_eq!(drawn(&app, &ctx), plain + 1, "the hovered layer's outline");
+    assert!(kept(&first, &geometry(&app, &ctx)), "the hover isn't part of the selection's geometry");
+    app.session.ds_mut().unwrap().hover = None;
+    app.session.tool.overlay.drop_target = Some(other);
+    assert_eq!(drawn(&app, &ctx), plain + 1, "the drop target's outline");
+    app.session.tool.overlay.drop_target = None;
+    assert_eq!(drawn(&app, &ctx), plain);
+}
+
+#[test]
+fn the_design_panels_instance_facts_follow_edits_and_the_selection() {
+    let mut s = Session::new();
+    let f = id(s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    id(s.execute("node.create", &json!({"type": "rectangle", "x": 10, "y": 10, "width": 20, "height": 20, "parent": f})).unwrap());
+    let main = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": main, "x": 300, "y": 0})).unwrap());
+    let child = s.doc().unwrap().node(inst).unwrap().children[0];
+    let ctx = Context::default();
+    let facts = |s: &Session| {
+        let ds = s.ds().unwrap();
+        crate::right::in_instance(&ctx, &ds.doc.clone(), &ds.selection.clone())
+    };
+    let facts_of = |s: &mut Session, ids: Value| {
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let f = facts(s);
+        (f.any, f.nested)
+    };
+    assert_eq!(facts_of(&mut s, json!([main])), (false, false));
+    assert_eq!(facts_of(&mut s, json!([inst])), (true, false));
+    assert_eq!(facts_of(&mut s, json!([inst, child])), (true, true));
+    assert_eq!(facts_of(&mut s, json!([inst])), (true, false));
+    s.execute("component.detach", &json!({"ids": [inst]})).unwrap();
+    assert!(s.doc().unwrap().node(inst).is_some(), "detaching keeps the layer");
+    assert_eq!(s.ds().unwrap().selection, vec![inst], "and the selection");
+    assert_eq!(facts(&s), crate::right::InInstance { any: false, nested: false }, "an edit");
+}
+
+#[test]
+fn the_position_fields_follow_edits_and_the_selection() {
+    let (mut app, ctx, ids) = setup();
+    let x = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        crate::right::position_values(&ctx, &ds.doc.clone(), &ds.selection.clone()).x
+    };
+    assert_eq!(x(&app), None, "mixed");
+    app.session.execute("select.set", &json!({"ids": [ids[1]]})).unwrap();
+    assert_eq!(x(&app), Some(80.0), "the selection");
+    app.set_props(&[ids[1]], json!({"x": 90}));
+    assert_eq!(x(&app), Some(90.0), "an edit");
+}
+
+/// The visual box of every shape one frame of the canvas overlays draws, in drawing order.
+fn boxes(app: &FigApp, ctx: &Context) -> Vec<Rect> {
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        overlays(app, &ui.ctx().layer_painter(LayerId::background()), &Tokens::light());
+    });
+    out.textures_delta.clear();
+    out.shapes.iter().map(|s| s.shape.visual_bounding_rect()).collect()
+}
+
+/// A drag of the selection held at (`x`, `y`) on the page, from (10, 10); snapping is off (Cmd).
+fn drag_to(app: &mut FigApp, x: f64, y: f64) {
+    let ev = |kind, x, y| PointerEvent { cmd: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    if app.session.ds().unwrap().interaction.is_none() {
+        app.session.pointer(&ev(PointerKind::Down, 10.0, 10.0)).unwrap();
+    }
+    app.session.pointer(&ev(PointerKind::Move, x, y)).unwrap();
+}
+
+#[test]
+fn a_move_shifts_the_geometry_kept_from_where_it_started() {
+    let (mut app, ctx, _) = setup();
+    let start = app.session.ds().unwrap().doc.clone();
+    drag_to(&mut app, 47.0, 71.0);
+    assert_eq!(app.session.ds().unwrap().interaction.as_ref().and_then(|i| i.moved_by), Some((37.0, 61.0)));
+    let moving = boxes(&app, &ctx);
+    let first = selection_geometry(&app, &Painter::new(ctx.clone(), LayerId::background(), Rect::EVERYTHING), &start, &app.session.selection());
+    drag_to(&mut app, 57.0, 91.0);
+    let again = boxes(&app, &ctx);
+    let kept_since = selection_geometry(&app, &Painter::new(ctx.clone(), LayerId::background(), Rect::EVERYTHING), &start, &app.session.selection());
+    assert!(kept(&first, &kept_since), "the geometry where the move started is kept for it");
+    // What shows is what the moved document shows when nothing is kept, to a hundredth of a point.
+    let mut fresh = FigApp::new(Session::new(), Box::new(NoServices));
+    fresh.canvas.rect = app.canvas.rect;
+    {
+        let (ds, now) = (fresh.session.ds_mut().unwrap(), app.session.ds().unwrap());
+        (ds.doc, ds.selection, ds.view) = (now.doc.clone(), now.selection.clone(), now.view.clone());
+    }
+    let ctx2 = Context::default();
+    set_canvas_page(&ctx2, Color32::WHITE);
+    let want = boxes(&fresh, &ctx2);
+    assert_eq!(again.len(), want.len());
+    for (got, want) in again.iter().zip(&want) {
+        assert!((got.min - want.min).length() < 0.01 && (got.max - want.max).length() < 0.01, "{got:?} != {want:?}");
+    }
+    assert_ne!(moving, again, "the second move shows further on");
+}
+
+#[test]
+fn the_gesture_start_stands_in_only_while_the_selection_is_only_moved() {
+    let (mut app, _, _) = setup();
+    let start = app.session.ds().unwrap().doc.clone();
+    assert!(crate::selection_cache::moved(app.session.ds().unwrap()).is_none(), "no gesture");
+    drag_to(&mut app, 30.0, 10.0);
+    let (base, d) = crate::selection_cache::moved(app.session.ds().unwrap()).expect("a plain move");
+    assert!(Arc::ptr_eq(&base, &start) && d == (20.0, 0.0));
+    // The selection changing under the gesture: the start no longer stands in.
+    app.session.ds_mut().unwrap().selection.pop();
+    assert!(crate::selection_cache::moved(app.session.ds().unwrap()).is_none());
+}
+
+#[test]
+fn the_align_buttons_are_off_for_a_layer_in_an_auto_layout_flow() {
+    let mut s = Session::new();
+    let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap());
+    let kid = id(s.execute("shape.rectangle", &json!({"parent": f, "x": 0, "y": 0, "width": 20, "height": 20})).unwrap());
+    s.execute("node.set", &json!({"id": f, "props": {"layout": "horizontal", "padding": 0, "gap": 0}})).unwrap();
+    s.execute("select.set", &json!({"ids": [kid]})).unwrap();
+    let app = FigApp::new(s, Box::new(NoServices));
+    let ctx = Context::default();
+    let ds = app.session.ds().unwrap();
+    let pv = crate::right::position_values(&ctx, &ds.doc.clone(), &ds.selection.clone());
+    assert!(!pv.can_align, "Align is greyed out");
+    assert!(pv.align_blocked, "and the tip says the frame places the layer");
+}
+
+#[test]
+fn scale_handles_follow_each_displayed_fill_while_the_next_render_is_pending() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.set_props(&[id], json!({"fill": "#ff0000"}));
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let render = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        let mut job = job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200));
+        job.scale_hint = app.session.tool.overlay.scale;
+        render_now(&job).unwrap()
+    };
+    let assert_handle = |app: &FigApp, corner| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, ui.painter(), &Tokens::light());
+        });
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.center() == corner && r.fill == Color32::WHITE)),
+            "the bottom-right handle stays on the displayed fill"
+        );
+        out.shapes
+    };
+    let corner = |app: &FigApp| {
+        let b = app.session.doc().unwrap().world_bounds(id).unwrap();
+        app.to_screen(b.x1, b.y1)
+    };
+    let fill_corner = |app: &FigApp, image: &crate::render_worker::Done| {
+        let pixels = image.image.whole().unwrap();
+        let last = pixels.pixels.iter().rposition(|c| *c == Color32::RED).expect("red rectangle");
+        let x = (last % pixels.size[0] + 1) as f64;
+        let y = (last / pixels.size[0] + 1) as f64;
+        app.to_screen(image.view.origin.0 + x / image.view.scale, image.view.origin.1 + y / image.view.scale)
+    };
+    let mut image = render(&app);
+    app.session.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 1.0)).unwrap();
+    for (next, release) in [(100.0, false), (75.0, true)] {
+        let shown = fill_corner(&app, &image);
+        app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+        app.session.pointer(&PointerEvent::at(PointerKind::Move, next, next, 1.0)).unwrap();
+        assert_ne!(shown, corner(&app));
+        assert_handle(&app, shown);
+        image = render(&app);
+        if release {
+            app.session.pointer(&PointerEvent::at(PointerKind::Up, next, next, 1.0)).unwrap();
+            assert_handle(&app, shown);
+            let alt = egui::Modifiers::ALT;
+            super::input::send(&mut app, &ctx, PointerKind::Down, shown, &alt);
+            assert_handle(&app, shown);
+            app.session.ds_mut().unwrap().view.snap_objects = false;
+            let before = corner(&app);
+            let to = shown - vec2(10.0, 10.0);
+            super::input::send(&mut app, &ctx, PointerKind::Move, to, &alt);
+            let active = app.session.tool.overlay.scale.expect("pressing the displayed corner scales again");
+            let retained = app.canvas.tex_scale.unwrap();
+            assert_eq!(retained.factor, 2.0);
+            assert_ne!(active.pivot, retained.pivot);
+            let shapes = assert_handle(&app, shown);
+            assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().ends_with(" · 2x"))));
+            let pivot = app.to_screen(active.pivot[0], active.pivot[1]);
+            assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center == pivot && c.fill == Color32::WHITE)));
+            super::input::send(&mut app, &ctx, PointerKind::Up, to, &alt);
+            assert!(corner(&app).x < before.x, "an inward drag shrinks the committed rectangle");
+            image = render(&app);
+        }
+    }
+    app.canvas.take_render(&ctx, image, egui::TextureOptions::LINEAR);
+    assert_handle(&app, corner(&app));
+}
+
+#[test]
+fn scale_snap_guides_wait_for_the_snapped_frame() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::render_now;
+
+    let (mut app, ctx, ids) = setup();
+    app.session.execute("select.set", &json!({"ids": [ids[0]]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    app.session.ds_mut().unwrap().view.snap_objects = true;
+    let show_frame = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        let job = job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), 1.0, 200, 200));
+        app.canvas.take_render(&ctx, render_now(&job).unwrap(), egui::TextureOptions::LINEAR);
+    };
+    let has_guide = |app: &FigApp| {
+        let t = Tokens::light();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            overlays(app, ui.painter(), &t);
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == t.guide))
+    };
+    show_frame(&mut app);
+    app.session.pointer(&PointerEvent::at(PointerKind::Down, 50.0, 50.0, 1.0)).unwrap();
+    app.session.pointer(&PointerEvent::at(PointerKind::Move, 80.0, 80.0, 1.0)).unwrap();
+    assert!(!app.session.tool.overlay.guides.is_empty(), "the corner snapped to the next rectangle");
+    assert!(!has_guide(&app), "the displayed corner has not reached the target");
+    show_frame(&mut app);
+    assert!(has_guide(&app), "the guide appears with the snapped corner");
+}
+
+#[test]
+fn scale_handles_follow_a_restored_page_and_its_zoom_preview() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::{preview_with, render_now};
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let at = |app: &FigApp, zoom| {
+        let ds = app.session.ds().unwrap();
+        job(&ds.doc, ds.page, ds.uid, view_at((50.0, 50.0), zoom, 200, 200))
+    };
+    let old = at(&app, 2.0);
+    app.canvas.take_render(&ctx, render_now(&old).unwrap(), egui::TextureOptions::LINEAR);
+    let before = boxes(&app, &ctx);
+    for (kind, xy) in [(PointerKind::Down, 50.0), (PointerKind::Move, 100.0), (PointerKind::Up, 100.0)] {
+        app.session.pointer(&PointerEvent::at(kind, xy, xy, 1.0)).unwrap();
+    }
+    app.canvas.switch_to((old.uid, NodeId(old.page.0 + 100)));
+    app.canvas.switch_to((old.uid, old.page));
+    assert_eq!(boxes(&app, &ctx), before, "the cached page still shows the original rectangle");
+
+    let wide = at(&app, 1.0);
+    let coarse = preview_with(&wide, &mut Default::default()).unwrap();
+    app.canvas.take_render(&ctx, coarse, egui::TextureOptions::LINEAR);
+    assert!(app.canvas.sharper().is_none(), "the old sharp rectangle must not cover the scaled preview");
+    let scaled = boxes(&app, &ctx);
+    assert_ne!(scaled, before);
+    app.canvas.take_render(&ctx, render_now(&wide).unwrap(), egui::TextureOptions::LINEAR);
+    assert_eq!(boxes(&app, &ctx), scaled);
+}
+
+#[test]
+fn scale_discards_old_surround_strips_when_the_main_fill_shrinks() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::{Surround, render_now};
+
+    let (mut app, ctx, ids) = setup();
+    let id = ids[0];
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("tool.scale", &json!({})).unwrap();
+    let at = |app: &FigApp| {
+        let ds = app.session.ds().unwrap();
+        job(&ds.doc, ds.page, ds.uid, view_at((15.0, 15.0), 1.0, 40, 40))
+    };
+    app.canvas.rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0));
+    let view = &mut app.session.ds_mut().unwrap().view;
+    (view.cx, view.cy, view.vw, view.vh, view.zoom) = (15.0, 15.0, 40.0, 40.0, 1.0);
+    assert!(!app.canvas.rect.contains(app.to_screen(45.0, 45.0)));
+    let mut surround = Surround::default();
+    let old = at(&app);
+    app.canvas.take_render(&ctx, render_now(&old).unwrap(), egui::TextureOptions::LINEAR);
+    app.canvas.take_surround(&ctx, surround.render(&old).unwrap());
+    app.session.ds_mut().unwrap().view.snap_objects = false;
+    for (kind, xy) in [(PointerKind::Down, 50.0), (PointerKind::Move, 25.0), (PointerKind::Up, 25.0)] {
+        app.session.pointer(&PointerEvent::at(kind, xy, xy, 1.0)).unwrap();
+    }
+    app.session.ds_mut().unwrap().view.zoom = 0.5;
+    let strip = app.to_screen(45.0, 45.0);
+    assert!(app.canvas.rect.contains(strip));
+    assert!(app.session.doc().unwrap().world_bounds(id).unwrap().x1 < 45.0);
+    assert!(super::surround_image(&app, 1.0).unwrap().1.contains(strip), "the old surround covers the exposed fill");
+    let scaled = at(&app);
+    app.canvas.take_render(&ctx, render_now(&scaled).unwrap(), egui::TextureOptions::LINEAR);
+    assert!(super::surround_image(&app, 1.0).is_none(), "the scaled fill cannot show the old strip");
+    app.canvas.take_surround(&ctx, surround.render(&scaled).unwrap());
+    assert!(super::surround_image(&app, 1.0).unwrap().1.contains(strip));
+}
+
+#[test]
+fn a_distant_edit_keeps_surround_pixels_visible_after_a_pan() {
+    use super::zoom_preview_tests::{job, view_at};
+    use crate::render_worker::Worker;
+    use std::time::{Duration, Instant};
+
+    figz_text::scan_system_fonts();
+    let (mut app, ctx, ids) = setup();
+    app.canvas.rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0));
+    let view = &mut app.session.ds_mut().unwrap().view;
+    (view.cx, view.cy, view.vw, view.vh, view.zoom) = (15.0, 15.0, 40.0, 40.0, 1.0);
+    let mut worker = Worker::new(ctx.clone());
+    let mut render = |app: &mut FigApp| {
+        let ds = app.session.ds().unwrap();
+        worker.submit(job(&ds.doc, ds.page, ds.uid, view_at((15.0, 15.0), 1.0, 40, 40)));
+        let start = Instant::now();
+        while worker.in_flight() {
+            assert!(start.elapsed() < Duration::from_secs(60), "render timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let main = worker.poll().unwrap();
+        assert!(Arc::ptr_eq(&main.doc, &ds.doc));
+        app.canvas.take_render(&ctx, main, egui::TextureOptions::LINEAR);
+        if let Some(around) = worker.surround() {
+            app.canvas.take_surround(&ctx, around);
+        }
+    };
+    render(&mut app);
+    app.set_props(&[ids[3]], json!({"x": 250}));
+    render(&mut app);
+    app.session.ds_mut().unwrap().view.cx += 15.0;
+    let strip = app.to_screen(45.0, 15.0);
+    assert!(app.canvas.rect.contains(strip));
+    assert!(super::surround_image(&app, 1.0).is_some_and(|(_, rect)| rect.contains(strip)));
+}

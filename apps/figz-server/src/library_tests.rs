@@ -1,6 +1,7 @@
 //! Team libraries end to end over loopback, with the server in-process on a temporary data
 //! directory: a file publishes its library to the server, another file enables it with a view
-//! link, places a component and overrides it; the library is republished with a change, the other
+//! link, places a component and overrides it; the library is republished with a change made on a
+//! branch (refused from the branch, published from main after the merge), the other
 //! file's app notices in the background and accepts the update (the override stays); usage counts;
 //! view links can't publish; junk library requests are refused and the server keeps serving.
 
@@ -41,6 +42,36 @@ fn answer(raw: &mut Raw) -> LibraryReply {
     }
 }
 
+/// Junk from an edit link is refused and the library unharmed; a wrong token isn't let in.
+fn junk_is_refused(addr: std::net::SocketAddr, edit: &Invite) {
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(edit));
+    assert_eq!(answer(&mut raw), LibraryReply::Ready { access: Access::Edit });
+    raw.send(&ClientMsg::Library(LibraryReq::Fetch { have: None, usage: None }));
+    let LibraryReply::Library { version: 2, archive } = answer(&mut raw) else { panic!("no library") };
+    let mut rng = Rng::new(5);
+    for round in 0..12 {
+        let mut junk = if round % 3 == 0 { vec![0x5A; 1 + rng.below(4096)] } else { archive.clone() };
+        for _ in 0..1 + rng.below(8) {
+            let i = rng.below(junk.len());
+            junk[i] = rng.next_u64() as u8;
+        }
+        raw.send(&ClientMsg::Library(LibraryReq::Publish { archive: junk }));
+        assert!(matches!(answer(&mut raw), LibraryReply::Failed { .. }), "round {round}");
+    }
+    let flood = Usage { file: "\u{7}Spam\n".repeat(100), components: (0..5_000).map(|i| (NodeId(i), 1)).collect() };
+    raw.send(&ClientMsg::Library(LibraryReq::Fetch { have: Some(2), usage: Some(flood) }));
+    assert_eq!(answer(&mut raw), LibraryReply::Unchanged { version: 2 });
+    raw.send(&ClientMsg::Library(LibraryReq::Usage));
+    let LibraryReply::Usage(files) = answer(&mut raw) else { panic!("no usage") };
+    let spam = files.iter().find(|f| f.usage.file.starts_with("Spam")).unwrap();
+    assert!(spam.usage.file.chars().count() <= 256 && !spam.usage.file.contains('\n'), "names are cleaned and capped");
+    assert_eq!(spam.usage.components.len(), 1_000, "reports are capped");
+    let mut raw = Raw::connect(addr);
+    raw.send(&open(&Invite { token: "nope".into(), ..edit.clone() }));
+    assert!(matches!(raw.next(), ServerMsg::Refused { .. }));
+}
+
 #[test]
 fn publish_enable_update_and_usage() {
     let dir = TempDir::new("library");
@@ -70,8 +101,13 @@ fn publish_enable_update_and_usage() {
     assert_eq!(fill(&b, inst), "0000FF");
     assert_eq!(ex(&mut b, "library.list", json!({}))["libraries"][0]["server"], true);
 
-    // Ada changes the Button and publishes again; nothing more to publish after that.
+    // Ada changes the Button on a branch: no publish from there. Merged, main publishes it; nothing
+    // more to publish after that.
+    let branch = ex(&mut a, "branch.create", json!({"name": "Green"}))["id"].clone();
     ex(&mut a, "node.set", json!({"id": button, "props": {"fill": "#00ff00"}}));
+    let e = a.execute("library.publishToServer", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("merge"), "{e}");
+    ex(&mut a, "branch.merge", json!({"id": branch}));
     assert_eq!(ex(&mut a, "library.publishToServer", json!({}))["version"], 2);
     let e = a.execute("library.publishToServer", &json!({})).unwrap_err().to_string();
     assert!(e.contains("no changes"), "{e}");
@@ -106,34 +142,8 @@ fn publish_enable_update_and_usage() {
     raw.send(&ClientMsg::Library(LibraryReq::Publish { archive: vec![1, 2, 3] }));
     assert!(matches!(answer(&mut raw), LibraryReply::Failed { reason } if reason.contains("only view")));
 
-    // Junk from an edit link: refused, the library unharmed. A wrong token isn't let in.
     let edit = Invite::parse(&p.edit).unwrap();
-    let mut raw = Raw::connect(addr);
-    raw.send(&open(&edit));
-    assert_eq!(answer(&mut raw), LibraryReply::Ready { access: Access::Edit });
-    raw.send(&ClientMsg::Library(LibraryReq::Fetch { have: None, usage: None }));
-    let LibraryReply::Library { version: 2, archive } = answer(&mut raw) else { panic!("no library") };
-    let mut rng = Rng::new(5);
-    for round in 0..12 {
-        let mut junk = if round % 3 == 0 { vec![0x5A; 1 + rng.below(4096)] } else { archive.clone() };
-        for _ in 0..1 + rng.below(8) {
-            let i = rng.below(junk.len());
-            junk[i] = rng.next_u64() as u8;
-        }
-        raw.send(&ClientMsg::Library(LibraryReq::Publish { archive: junk }));
-        assert!(matches!(answer(&mut raw), LibraryReply::Failed { .. }), "round {round}");
-    }
-    let flood = Usage { file: "\u{7}Spam\n".repeat(100), components: (0..5_000).map(|i| (NodeId(i), 1)).collect() };
-    raw.send(&ClientMsg::Library(LibraryReq::Fetch { have: Some(2), usage: Some(flood) }));
-    assert_eq!(answer(&mut raw), LibraryReply::Unchanged { version: 2 });
-    raw.send(&ClientMsg::Library(LibraryReq::Usage));
-    let LibraryReply::Usage(files) = answer(&mut raw) else { panic!("no usage") };
-    let spam = files.iter().find(|f| f.usage.file.starts_with("Spam")).unwrap();
-    assert!(spam.usage.file.chars().count() <= 256 && !spam.usage.file.contains('\n'), "names are cleaned and capped");
-    assert_eq!(spam.usage.components.len(), 1_000, "reports are capped");
-    let mut raw = Raw::connect(addr);
-    raw.send(&open(&Invite { token: "nope".into(), ..edit.clone() }));
-    assert!(matches!(raw.next(), ServerMsg::Refused { .. }));
+    junk_is_refused(addr, &edit);
     assert_eq!(ex(&mut b, "library.list", json!({}))["libraries"][0]["version"], 2);
 
     // Kept on disk: the library is there after the server stops.
