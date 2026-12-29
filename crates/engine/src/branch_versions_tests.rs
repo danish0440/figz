@@ -35,12 +35,12 @@ fn branched() -> (Session, String, NodeId) {
 fn versions_saved_on_a_branch_are_the_branchs_own() {
     let (mut s, _, r) = branched();
     let original = layer_name(&s, r);
-    // A new branch's history starts empty: the main file's versions stay with it.
-    assert!(names(&mut s).is_empty());
+    // A new branch's history starts with its creation: the main file's versions stay with it.
+    assert_eq!(names(&mut s), ["Branch created"]);
     ok(&mut s, "node.set", json!({"id": r, "props": {"name": "Before"}}));
     let v = ok(&mut s, "file.saveVersion", json!({"name": "Branch v1"}))["id"].clone();
     ok(&mut s, "node.set", json!({"id": r, "props": {"name": "After"}}));
-    assert_eq!(names(&mut s), ["Branch v1"]);
+    assert_eq!(names(&mut s), ["Branch created", "Branch v1"]);
     // Viewing a branch version shows it read-only; going back shows the branch as it is.
     ok(&mut s, "version.preview", json!({"id": v}));
     assert_eq!(layer_name(&s, r), "Before");
@@ -77,14 +77,106 @@ fn branch_versions_save_with_the_file_and_survive_merging() {
     ok(&mut t, "file.open", json!({"path": path}));
     assert_eq!(names(&mut t), ["Main v1"]);
     ok(&mut t, "branch.open", json!({"id": id}));
-    assert_eq!(names(&mut t), ["Branch v1", "Autosave"]);
+    assert_eq!(names(&mut t), ["Branch created", "Branch v1", "Autosave"]);
     // Merging adds a version to the main file's history; the branch keeps its own.
     ok(&mut t, "branch.merge", json!({}));
     assert_eq!(names(&mut t), ["Main v1", "Autosave", "Merged “Explore”"]);
     assert_eq!(layer_name(&t, r), "On the branch, later");
     ok(&mut t, "branch.open", json!({"id": id}));
-    assert_eq!(names(&mut t), ["Branch v1", "Autosave"]);
+    assert_eq!(names(&mut t), ["Branch created", "Branch v1", "Autosave"]);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_merge_never_drops_the_design_before_it_to_make_room() {
+    let (mut s, id, r) = branched();
+    ok(&mut s, "node.set", json!({"id": r, "props": {"name": "On the branch"}}));
+    ok(&mut s, "doc.switch", json!({"index": 0}));
+    for i in 1..figz_format::MAX_VERSIONS - 1 {
+        ok(&mut s, "file.saveVersion", json!({"name": format!("v{i}")}));
+    }
+    // An edit on main whose only autosave is deleted: 99 named versions, the edit in none.
+    ok(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10}));
+    let edited = s.doc().unwrap().nodes().count();
+    assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], true);
+    ok(&mut s, "version.delete", json!({"auto": true}));
+    ok(&mut s, "version.preview", json!({"index": 0}));
+    let before = ok(&mut s, "version.list", json!({}));
+    assert!(s.execute("branch.merge", &json!({"id": id})).unwrap_err().to_string().contains("version history is full"));
+    assert_eq!(ok(&mut s, "version.list", json!({})), before, "the preview and history stay intact");
+    ok(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(names(&mut s).len(), figz_format::MAX_VERSIONS - 1);
+    assert_eq!(s.doc().unwrap().nodes().count(), edited);
+    assert_ne!(layer_name(&s, r), "On the branch");
+
+    // With one slot more both fit: the design before the merge, then the merge.
+    ok(&mut s, "version.delete", json!({"index": 0}));
+    ok(&mut s, "branch.merge", json!({"id": id}));
+    let n = names(&mut s);
+    assert_eq!(n.len(), figz_format::MAX_VERSIONS);
+    assert_eq!(n[n.len() - 2..], ["Autosave", "Merged “Explore”"]);
+    assert_eq!(layer_name(&s, r), "On the branch");
+    let kept = ok(&mut s, "version.list", json!({}))[figz_format::MAX_VERSIONS - 2]["id"].clone();
+    ok(&mut s, "version.preview", json!({"id": kept}));
+    assert_eq!(s.doc().unwrap().nodes().count(), edited, "the kept version holds the edit");
+    assert_ne!(layer_name(&s, r), "On the branch");
+}
+
+#[test]
+fn merging_requires_room_beyond_the_existing_checkpoint() {
+    for auto in [true, false] {
+        let (mut s, id, r) = branched();
+        ok(&mut s, "node.set", json!({"id": r, "props": {"name": "On the branch"}}));
+        ok(&mut s, "doc.switch", json!({"index": 0}));
+        for _ in 1..figz_format::MAX_VERSIONS - 1 {
+            ok(&mut s, "file.saveVersion", json!({}));
+        }
+        ok(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10}));
+        if auto {
+            assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], true);
+        } else {
+            ok(&mut s, "file.saveVersion", json!({}));
+        }
+        let before = ok(&mut s, "version.list", json!({}));
+        let main = s.ds().unwrap().doc.clone();
+        assert!(s.execute("branch.merge", &json!({"id": id})).unwrap_err().to_string().contains("version history is full"));
+        assert_eq!(s.ds().unwrap().doc, main);
+        assert_eq!(ok(&mut s, "version.list", json!({})), before);
+    }
+}
+
+#[test]
+fn a_merge_keeps_a_restored_autosave_when_another_can_make_room() {
+    let (mut s, id, r) = branched();
+    ok(&mut s, "node.set", json!({"id": r, "props": {"name": "On the branch"}}));
+    ok(&mut s, "doc.switch", json!({"index": 0}));
+    for _ in 1..figz_format::MAX_VERSIONS - 2 {
+        ok(&mut s, "file.saveVersion", json!({}));
+    }
+    ok(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10}));
+    let edited = s.doc().unwrap().nodes().count();
+    let kept = ok(&mut s, "version.autosave", json!({}))["version"]["id"].clone();
+    ok(&mut s, "shape.rectangle", json!({"x": 520, "y": 0, "width": 10, "height": 10}));
+    assert_eq!(ok(&mut s, "version.autosave", json!({}))["saved"], true);
+    ok(&mut s, "version.restore", json!({"id": kept}));
+    ok(&mut s, "branch.merge", json!({"id": id}));
+
+    let path = std::env::temp_dir().join(format!("figz-merge-checkpoint-{}.figz", std::process::id()));
+    ok(&mut s, "file.saveAs", json!({"path": path}));
+    let mut reopened = Session::empty();
+    ok(&mut reopened, "file.open", json!({"path": path}));
+    std::fs::remove_file(path).unwrap();
+    let history = ok(&mut reopened, "version.list", json!({}));
+    let history = history.as_array().unwrap();
+    let autosaves: Vec<_> = history.iter().filter(|v| v["auto"] == true).map(|v| &v["id"]).collect();
+    assert_eq!(autosaves, [&kept]);
+    let merged = history.last().unwrap();
+    assert_eq!(merged["name"], "Merged “Explore”");
+    ok(&mut reopened, "version.preview", json!({"id": merged["id"]}));
+    assert_eq!(layer_name(&reopened, r), "On the branch");
+    ok(&mut reopened, "version.preview", json!({"id": kept}));
+    assert_ne!(layer_name(&reopened, r), "On the branch");
+    assert_eq!(reopened.doc().unwrap().nodes().count(), edited);
 }
 
 #[test]
@@ -94,7 +186,7 @@ fn archiving_keeps_the_branch_history() {
     ok(&mut s, "branch.archive", json!({}));
     assert_eq!(names(&mut s), ["Main v1"]);
     ok(&mut s, "branch.open", json!({"id": id}));
-    assert_eq!(names(&mut s), ["Branch v1"]);
+    assert_eq!(names(&mut s), ["Branch created", "Branch v1"]);
 }
 
 #[test]
