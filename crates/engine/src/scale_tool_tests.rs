@@ -57,29 +57,54 @@ fn anchors_round_trip() {
 }
 
 #[test]
-fn the_pivot_is_the_anchor_unless_it_is_on_the_dragged_side() {
+fn the_pivot_is_the_opposite_handle_or_the_centre_with_alt() {
     let (w, h) = (100.0, 50.0);
-    let tl = (0, 0);
-    // Bottom-right corner from the top-left anchor: classic, by the axis that moved the most.
-    assert_eq!(scale_factor(Handle::Corner(2), Point::new(200.0, 60.0), w, h, tl, false), Some((2.0, Point::new(0.0, 0.0))));
-    // Top-right corner: the anchor is on its top side, so the opposite corner stays put.
-    assert_eq!(scale_factor(Handle::Corner(1), Point::new(150.0, -25.0), w, h, tl, false), Some((1.5, Point::new(0.0, 50.0))));
-    // Right edge: from the anchor; left edge: the anchor is on it, so from the right edge.
-    assert_eq!(scale_factor(Handle::Edge(1), Point::new(50.0, 999.0), w, h, tl, false), Some((0.5, Point::new(0.0, 0.0))));
-    assert_eq!(scale_factor(Handle::Edge(3), Point::new(-100.0, 0.0), w, h, tl, false), Some((2.0, Point::new(100.0, 25.0))));
-    // A centre anchor, or Alt, scales about the centre.
-    assert_eq!(scale_factor(Handle::Corner(2), Point::new(150.0, 75.0), w, h, (1, 1), false), Some((2.0, Point::new(50.0, 25.0))));
-    assert_eq!(scale_factor(Handle::Edge(2), Point::new(0.0, 75.0), w, h, tl, true), Some((2.0, Point::new(50.0, 25.0))));
+    // Bottom-right corner: the top-left corner stays put, by the axis that moved the most.
+    assert_eq!(scale_factor(Handle::Corner(2), Point::new(200.0, 60.0), w, h, false), Some((2.0, Point::new(0.0, 0.0))));
+    // Top-right corner: the bottom-left corner stays put.
+    assert_eq!(scale_factor(Handle::Corner(1), Point::new(150.0, -25.0), w, h, false), Some((1.5, Point::new(0.0, 50.0))));
+    // Right edge: the left edge's middle; left edge: the right edge's middle.
+    assert_eq!(scale_factor(Handle::Edge(1), Point::new(50.0, 999.0), w, h, false), Some((0.5, Point::new(0.0, 25.0))));
+    assert_eq!(scale_factor(Handle::Edge(3), Point::new(-100.0, 0.0), w, h, false), Some((2.0, Point::new(100.0, 25.0))));
+    // Alt scales about the centre.
+    assert_eq!(scale_factor(Handle::Edge(2), Point::new(0.0, 75.0), w, h, true), Some((2.0, Point::new(50.0, 25.0))));
     // Past the pivot flips; it never collapses to nothing.
-    assert_eq!(scale_factor(Handle::Corner(2), Point::new(-100.0, -50.0), w, h, tl, false).map(|k| k.0), Some(-1.0));
-    assert_eq!(scale_factor(Handle::Corner(2), Point::new(0.0, 0.0), w, h, tl, false).map(|k| k.0), Some(0.01));
+    assert_eq!(scale_factor(Handle::Corner(2), Point::new(-100.0, -50.0), w, h, false).map(|k| k.0), Some(-1.0));
+    assert_eq!(scale_factor(Handle::Corner(2), Point::new(0.0, 0.0), w, h, false).map(|k| k.0), Some(0.01));
     // Lines (no height) scale along their length.
-    assert_eq!(scale_factor(Handle::Corner(1), Point::new(300.0, 7.0), 100.0, 0.0, tl, false).map(|k| k.0), Some(3.0));
+    assert_eq!(scale_factor(Handle::Corner(1), Point::new(300.0, 7.0), 100.0, 0.0, false).map(|k| k.0), Some(3.0));
     for bad in [f64::NAN, f64::INFINITY] {
-        assert_eq!(scale_factor(Handle::Corner(2), Point::new(bad, 0.0), w, h, tl, false), None);
+        assert_eq!(scale_factor(Handle::Corner(2), Point::new(bad, 0.0), w, h, false), None);
     }
-    assert_eq!(scale_factor(Handle::Rotate(0), Point::new(1.0, 1.0), w, h, tl, false), None);
-    assert_eq!(scale_factor(Handle::Corner(2), Point::new(5.0, 5.0), 0.0, 0.0, tl, false), None);
+    assert_eq!(scale_factor(Handle::Rotate(0), Point::new(1.0, 1.0), w, h, false), None);
+    assert_eq!(scale_factor(Handle::Corner(2), Point::new(5.0, 5.0), 0.0, 0.0, false), None);
+}
+
+/// Measured in Figma's web app, 2026-11-09: a drag ignores the origin grid and pivots on the
+/// opposite handle (a 100 x 100 layer at 9000, 5000: the bottom-right corner keeps the top left;
+/// the right edge keeps the left edge's middle and scales both ways).
+#[test]
+fn a_scale_handle_drag_pivots_on_the_opposite_handle_whatever_the_origin() {
+    for origin in ["c", "tl"] {
+        let mut s = Session::new();
+        let r = rect(&mut s, 9000.0, 5000.0, 100.0, 100.0);
+        ex(&mut s, "select.set", json!({"ids": [r]}));
+        ex(&mut s, "tool.scale", json!({}));
+        ex(&mut s, "tool.scaleAnchor", json!({"anchor": origin}));
+        drag(&mut s, (9100.0, 5100.0), (9144.0, 5144.0), false);
+        assert_rect(bounds(&s, r), [9000.0, 5000.0, 9144.0, 5144.0]);
+        s.undo().unwrap();
+        // The right edge's middle: the left edge's middle stays, the layer scales evenly.
+        drag(&mut s, (9100.0, 5050.0), (9150.0, 5050.0), false);
+        assert_rect(bounds(&s, r), [9000.0, 4975.0, 9150.0, 5125.0]);
+    }
+}
+
+#[test]
+fn the_scale_origin_starts_at_the_centre() {
+    let mut s = Session::new();
+    assert_eq!(ex(&mut s, "tool.scaleAnchor", json!({}))["anchor"], json!("c"));
+    assert_eq!(s.tool.scale_anchor, (1, 1));
 }
 
 #[test]
@@ -118,7 +143,7 @@ fn the_live_readout_shows_the_factor_and_pivot() {
 }
 
 #[test]
-fn the_anchor_and_alt_choose_what_stays_put() {
+fn the_anchor_is_read_back_and_alt_scales_from_the_centre() {
     let mut s = Session::new();
     let r = rect(&mut s, 0.0, 0.0, 100.0, 50.0);
     ex(&mut s, "select.set", json!({"ids": [r]}));
@@ -126,12 +151,13 @@ fn the_anchor_and_alt_choose_what_stays_put() {
     assert_eq!(ex(&mut s, "tool.scaleAnchor", json!({"anchor": "c"}))["anchor"], json!("c"));
     assert_eq!(ex(&mut s, "tool.scaleAnchor", json!({}))["anchor"], json!("c"), "reads it back");
     assert!(s.execute("tool.scaleAnchor", &json!({"anchor": "nowhere"})).is_err());
+    // A drag pivots on the opposite corner whatever the anchor.
     drag(&mut s, (100.0, 50.0), (150.0, 75.0), false);
-    assert_rect(bounds(&s, r), [-50.0, -25.0, 150.0, 75.0]);
+    assert_rect(bounds(&s, r), [0.0, 0.0, 150.0, 75.0]);
     // Alt scales from the centre whatever the anchor.
     ex(&mut s, "tool.scaleAnchor", json!({"anchor": "tl"}));
     drag(&mut s, (150.0, 75.0), (125.0, 62.5), true);
-    assert_rect(bounds(&s, r), [-25.0, -12.5, 125.0, 62.5]);
+    assert_rect(bounds(&s, r), [25.0, 12.5, 125.0, 62.5]);
 }
 
 #[test]
@@ -239,4 +265,68 @@ fn the_scale_tool_only_acts_on_handles() {
     assert_eq!(s.selection(), vec![r]);
     assert_rect(bounds(&s, r), [10.0, 10.0, 110.0, 60.0]);
     assert!(near(s.doc().unwrap().node(r).unwrap().width, 100.0));
+}
+
+#[test]
+fn scale_node_scales_vector_point_corner_radius() {
+    let mut s = Session::new();
+    let v = id_of(&ex(&mut s, "vector.create", json!({"points": [[0, 0], [100, 0], [100, 100], [0, 100]], "closed": true}))["id"]).unwrap();
+    ex(&mut s, "node.set", json!({"id": v, "props": {"cornerRadius": 10}}));
+    ex(&mut s, "transform.scale", json!({"ids": [v], "factor": 2}));
+    let d = s.doc().unwrap();
+    let NodeKind::Vector { network } = &d.node(v).unwrap().kind else { panic!("not a vector") };
+    assert!(!network.vertices.is_empty());
+    for vx in &network.vertices {
+        assert_eq!(vx.radius, 20.0, "corner radius scaled with the layer");
+    }
+}
+
+/// #4286: a flattened shape's tiles grow with it exactly once: tiled images, and patterns whether their source grows too
+/// or not, in fills of the region's own or the layer's.
+#[test]
+fn scaling_a_flattened_shape_scales_its_tiles_once() {
+    use figz_color::{ImageScaleMode, Paint, PaintKind, PatternPaint};
+    use figz_geom::Affine;
+    // How the last region's tiles lie in the layer: (from tile to layer, the space between two there).
+    let tiles_of = |s: &Session, id: NodeId| {
+        let doc = s.doc().unwrap();
+        let n = doc.node(id).unwrap();
+        let NodeKind::Vector { network } = &n.kind else { panic!("not a vector") };
+        let region = network.regions.last().unwrap();
+        let (tile, spacing) = match &region.fills.as_ref().unwrap_or(&n.fills)[0].kind {
+            PaintKind::Image(img) => (Affine::new(img.tile_transform) * Affine::scale(img.scale), 0.0),
+            PaintKind::Pattern(p) => (Affine::scale(p.scale * doc.node(NodeId(p.source)).unwrap().width), p.spacing.0),
+            other => panic!("no tiles: {other:?}"),
+        };
+        let space = region.paint_frame(n.width, n.height).2;
+        let mut lie = (space * tile).as_coeffs().to_vec();
+        lie.push(space.as_coeffs()[0] * spacing);
+        lie
+    };
+    // Beside a solid, the regions keep fills of their own.
+    let cases = ["image", "pattern", "pattern and its source"].into_iter().flat_map(|tiles| [(tiles, true), (tiles, false)]);
+    for (tiles, beside_a_solid) in cases {
+        let mut s = Session::new();
+        let source = rect(&mut s, 500.0, 0.0, 8.0, 8.0);
+        let mut ids = if beside_a_solid { vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0)] } else { vec![] };
+        let tiled = rect(&mut s, 60.0, 10.0, 80.0, 40.0);
+        let mut paint = Paint::image("picture", ImageScaleMode::Tile);
+        if let PaintKind::Image(img) = &mut paint.kind {
+            (img.scale, img.tile_transform[4]) = (0.5, 3.0);
+        }
+        if tiles != "image" {
+            paint.kind = PaintKind::Pattern(PatternPaint { spacing: (3.0, 0.0), ..PatternPaint::new(source.0) });
+        }
+        s.doc_mut().unwrap().get_mut(tiled).unwrap().fills = vec![paint];
+        ids.push(tiled);
+        let flat = id_of(&ex(&mut s, "vector.flatten", json!({"ids": ids}))["id"]).unwrap();
+        let mut scaled = flat;
+        if tiles == "pattern and its source" {
+            scaled = id_of(&ex(&mut s, "object.group", json!({"ids": [flat, source]}))["id"]).unwrap();
+        }
+        let before = tiles_of(&s, flat);
+        ex(&mut s, "transform.scale", json!({"ids": [scaled], "factor": 2}));
+        let after = tiles_of(&s, flat);
+        assert!(after.iter().zip(&before).all(|(a, b)| near(*a, 2.0 * b)), "{tiles}, beside a solid {beside_a_solid}: {before:?} to {after:?}");
+    }
 }
