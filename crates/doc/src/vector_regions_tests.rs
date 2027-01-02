@@ -30,7 +30,32 @@ fn nested() -> VectorNetwork {
 }
 
 fn region(loops: Vec<Vec<usize>>, winding: WindingRule) -> Region {
-    Region { loops, winding }
+    Region { loops, winding, fills: None, ..Default::default() }
+}
+
+#[test]
+fn region_fills_default_to_inheritance_and_keep_explicit_empty() {
+    let legacy: Region = serde_json::from_value(serde_json::json!({"loops": []})).unwrap();
+    assert_eq!(legacy.fills, None);
+    let empty = Region { fills: Some(Vec::new()), ..legacy };
+    let value = serde_json::to_value(empty).unwrap();
+    assert!(value["fills"].as_array().is_some_and(Vec::is_empty));
+    let inherited = serde_json::to_value(region(Vec::new(), WindingRule::NonZero)).unwrap();
+    assert!(inherited.get("fills").is_none());
+}
+
+#[test]
+fn region_paint_space_roundtrips_and_rejects_nonfinite_inverse() {
+    use crate::RegionPaintSpace;
+    use figz_geom::Affine;
+    let mut r = region(Vec::new(), WindingRule::EvenOdd);
+    assert_eq!(r.paint_frame(100.0, 40.0), (100.0, 40.0, Affine::IDENTITY));
+    r.paint_space = Some(RegionPaintSpace { width: 30.0, height: 20.0, transform: Affine::translate((4.0, 8.0)) });
+    let decoded: Region = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+    assert_eq!(decoded, r);
+    assert_eq!(decoded.paint_frame(100.0, 40.0), (30.0, 20.0, Affine::translate((4.0, 8.0))));
+    r.paint_space.as_mut().unwrap().transform = Affine::scale_non_uniform(1e-320, 1.0);
+    assert_eq!(r.paint_frame(100.0, 40.0), (100.0, 40.0, Affine::IDENTITY));
 }
 
 fn p(x: f64, y: f64) -> Point {
@@ -86,7 +111,7 @@ fn the_last_overlapping_region_wins() {
 fn curved_edges_count_where_the_curve_runs() {
     let mut n = VectorNetwork {
         vertices: vec![Vertex::new(0.0, 0.0), Vertex::new(120.0, 0.0)],
-        segments: vec![Segment { a: 0, b: 1, ta: (0.0, -80.0), tb: (0.0, -80.0) }, Segment::line(1, 0)],
+        segments: vec![Segment { a: 0, b: 1, ta: (0.0, -80.0), tb: (0.0, -80.0), stroke: None }, Segment::line(1, 0)],
         regions: vec![region(vec![vec![0, 1]], WindingRule::NonZero)],
     };
     // 9. Inside the bulge, above the chord; 10. below the chord; 11. above the curve's top (-60).
@@ -105,7 +130,7 @@ fn curved_edges_count_where_the_curve_runs() {
 fn a_single_curved_segment_loop_encloses_its_area() {
     let n = VectorNetwork {
         vertices: vec![Vertex::new(0.0, 0.0)],
-        segments: vec![Segment { a: 0, b: 0, ta: (100.0, -100.0), tb: (-100.0, -100.0) }],
+        segments: vec![Segment { a: 0, b: 0, ta: (100.0, -100.0), tb: (-100.0, -100.0), stroke: None }],
         regions: vec![region(vec![vec![0]], WindingRule::NonZero)],
     };
     assert_eq!(n.region_at(p(0.0, -40.0)), Some(0));

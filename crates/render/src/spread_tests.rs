@@ -71,6 +71,31 @@ fn negative_spread_shrinks_an_ellipse_as_an_ellipse() {
 }
 
 #[test]
+fn segment_stroke_negative_spread_shrinks_the_silhouette_across_a_colour_change() {
+    use figz_doc::{SegmentStroke, VectorNetwork};
+    use figz_geom::Point;
+    let mut net = VectorNetwork::from_points(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(200.0, 0.0)], false);
+    net.segments[0].stroke = Some(SegmentStroke { color: Some(Color::BLACK), weight: None });
+    let (mut d, id) = shape(NodeKind::Vector { network: net.into() }, vec![EffectKind::DropShadow(shadow(-3.0))]);
+    let node = d.get_mut(id).unwrap();
+    node.fills.clear();
+    node.strokes = vec![Paint::solid(Color::WHITE)];
+    node.stroke.weight = 20.0;
+    let sil = shadow::silhouette(&d, d.node(id).unwrap()).unwrap();
+    let mask = shadow::spread_alpha(&sil, -3.0, Affine::translate((100.0, 100.0)), 400, 400).unwrap();
+    assert_eq!(alpha(&mask, 101.0, 100.0), 0, "the actual end retracts");
+    for x in 195..205 {
+        assert_eq!(alpha(&mask, f64::from(x), 100.0), 255, "gap at {x}");
+        assert_eq!(alpha(&mask, f64::from(x), 109.0), 0, "the outer edge retracts");
+    }
+    d.get_mut(id).unwrap().strokes[0].opacity = 0.0;
+    let sil = shadow::silhouette(&d, d.node(id).unwrap()).unwrap();
+    let mask = shadow::spread_alpha(&sil, -3.0, Affine::translate((100.0, 100.0)), 400, 400).unwrap();
+    assert_eq!(alpha(&mask, 150.0, 100.0), 255, "the overridden edge still casts");
+    assert_eq!(alpha(&mask, 250.0, 100.0), 0, "a transparent inherited edge casts no shadow");
+}
+
+#[test]
 fn spread_keeps_star_points_sharp() {
     let star = NodeKind::Star { count: 5, inner_ratio: 0.381_966 };
     let (d, n) = shape(star, vec![EffectKind::DropShadow(shadow(10.0))]);
@@ -140,5 +165,110 @@ fn spread_bands_are_cached_and_hostile_values_are_safe() {
         let (d, n) =
             shape(NodeKind::Star { count: 5, inner_ratio: 0.4 }, vec![EffectKind::DropShadow(shadow(s)), EffectKind::InnerShadow(shadow(s))]);
         let _ = render(&d, n);
+    }
+}
+
+/// An arc (a pie slice, or a ring cut short) has sharp corners where its ends meet its sides, and
+/// a spread mitres them out past the spread: its layer makes room for that, as a star's does. A
+/// clear shadow spread four times as far gives the same layer room to the full mitre: the shadow
+/// it casts is the same. (Both layers end at the view here, so they line up pixel for pixel;
+/// layers starting at different pixels can differ by a few levels at their edges.)
+#[test]
+fn arc_spread_mitres_are_not_cut_off() {
+    for kind in [
+        NodeKind::Ellipse { start: 1.0, sweep: 0.3, inner: 0.0 },
+        NodeKind::Ellipse { start: 0.0, sweep: 3.0, inner: 0.0 },
+        NodeKind::Ellipse { start: 1.0, sweep: 2.0, inner: 0.8 },
+    ] {
+        for spread in [25.0, 40.0] {
+            let (d, n) = shape(kind.clone(), vec![EffectKind::DropShadow(shadow(spread))]);
+            let clear = Shadow { color: Color::new(0.0, 0.0, 0.0, 0.0), ..shadow(spread * 4.0) };
+            let (roomy, m) = shape(kind.clone(), vec![EffectKind::DropShadow(shadow(spread)), EffectKind::DropShadow(clear)]);
+            let (a, b) = (render(&d, n), render(&roomy, m));
+            let worst = a.data().chunks(4).zip(b.data().chunks(4)).map(|(p, q)| p[3].abs_diff(q[3])).max().unwrap_or(0);
+            assert!(worst <= 2, "{kind:?}, a spread of {spread}: {worst} levels cut off");
+        }
+    }
+}
+
+/// A mitred stroke on an arc reaches out past its width at the arc's corners too, and a spread
+/// grows from there: a thin slice with both keeps its whole shadow.
+#[test]
+fn arc_stroke_mitres_are_not_cut_off() {
+    use figz_doc::{StrokeAlign, StrokeJoin};
+    let kind = NodeKind::Ellipse { start: std::f64::consts::FRAC_PI_2 - 0.015, sweep: 0.03, inner: 0.0 };
+    for align in [StrokeAlign::Center, StrokeAlign::Outside] {
+        let make = |effects: Vec<EffectKind>| {
+            let mut d = Document::new("arc");
+            let p = d.first_page().unwrap();
+            let n = d.create(p, kind.clone(), "S", 0.0, 190.0, 400.0, 20.0).unwrap();
+            let node = d.get_mut(n).unwrap();
+            node.fills = vec![Paint::solid(Color::WHITE)];
+            node.strokes = vec![Paint::solid(Color::WHITE)];
+            (node.stroke.weight, node.stroke.align, node.stroke.join, node.stroke.miter_limit) = (20.0, align, StrokeJoin::Miter, 4.0);
+            node.effects = effects.into_iter().map(|kind| Effect { kind, visible: true }).collect();
+            (d, n)
+        };
+        let (d, n) = make(vec![EffectKind::DropShadow(shadow(10.0))]);
+        let clear = Shadow { color: Color::new(0.0, 0.0, 0.0, 0.0), ..shadow(80.0) };
+        let (roomy, m) = make(vec![EffectKind::DropShadow(shadow(10.0)), EffectKind::DropShadow(clear)]);
+        let (a, b) = (render(&d, n), render(&roomy, m));
+        let worst = a.data().chunks(4).zip(b.data().chunks(4)).map(|(p, q)| p[3].abs_diff(q[3])).max().unwrap_or(0);
+        assert!(worst <= 2, "{align:?}: {worst} levels cut off");
+    }
+}
+
+/// A dashed stroke is cut into separate dashes with square ends, a width profile can step its
+/// width and a brush lays down shapes of its own: round a whole ellipse or a rounded box, a spread
+/// mitres out at their corners, past the box grown by the spread, and keeps its whole shadow.
+#[test]
+fn stroke_corners_spread_mitres_are_not_cut_off() {
+    use figz_doc::{Brush, Node, StrokeAlign, StrokeCap, WidthProfile};
+    type Style = fn(&mut Node);
+    let strokes: [(&str, Style); 4] = [
+        ("dashed", |n| n.stroke.dashes = vec![30.0, 30.0]),
+        ("dashed with square caps", |n| (n.stroke.dashes, n.stroke.dash_cap) = (vec![30.0, 30.0], Some(StrokeCap::Square))),
+        ("stepped", |n| n.stroke.width_profile = Some(WidthProfile::new([(0.0, 1.0), (0.25, 4.0), (0.26, 0.2), (0.75, 4.0)]))),
+        ("starry", |n| n.stroke.brush = Some(Brush::new("stars"))),
+    ];
+    let shapes = [(NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, 0.0), (NodeKind::Rectangle, 100.0)];
+    for (kind, radius) in shapes {
+        for (name, style) in strokes {
+            for align in [StrokeAlign::Outside, StrokeAlign::Center] {
+                let make = |effects: Vec<EffectKind>| {
+                    let (mut d, n) = shape(kind.clone(), effects);
+                    let node = d.get_mut(n).unwrap();
+                    node.corners.radii = [radius; 4];
+                    node.strokes = vec![Paint::solid(Color::WHITE)];
+                    (node.stroke.weight, node.stroke.align) = (20.0, align);
+                    style(node);
+                    (d, n)
+                };
+                let (d, n) = make(vec![EffectKind::DropShadow(shadow(30.0))]);
+                let clear = Shadow { color: Color::new(0.0, 0.0, 0.0, 0.0), ..shadow(120.0) };
+                let (roomy, m) = make(vec![EffectKind::DropShadow(shadow(30.0)), EffectKind::DropShadow(clear)]);
+                let (a, b) = (render(&d, n), render(&roomy, m));
+                let worst = a.data().chunks(4).zip(b.data().chunks(4)).map(|(p, q)| p[3].abs_diff(q[3])).max().unwrap_or(0);
+                // The stroke lands a little differently on a layer of another size, even when
+                // both have room to spare: up to 16 levels at a pixel or two. Cut off is 255.
+                assert!(worst <= 16, "{kind:?} radius {radius}, {name} {align:?}: {worst} levels cut off");
+            }
+        }
+    }
+}
+
+/// Without a spread, a dashed stroke reaches no further than a solid one: the bounds an export
+/// goes by stay the box grown by the stroke.
+#[test]
+fn a_dashed_stroke_without_a_spread_keeps_its_bounds() {
+    use figz_doc::StrokeAlign;
+    for kind in [NodeKind::Rectangle, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }] {
+        let (mut d, n) = shape(kind.clone(), vec![]);
+        let node = d.get_mut(n).unwrap();
+        node.strokes = vec![Paint::solid(Color::WHITE)];
+        (node.stroke.weight, node.stroke.align) = (20.0, StrokeAlign::Outside);
+        node.stroke.dashes = vec![30.0, 30.0];
+        let b = crate::export_bounds(&d, n).unwrap();
+        assert_eq!((b.x0, b.y0, b.x1, b.y1), (80.0, 80.0, 320.0, 320.0), "{kind:?}");
     }
 }
