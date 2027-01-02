@@ -19,6 +19,23 @@ use crate::shadow::{Outline, spread_alpha};
 const MAX_DEPTH: usize = 256;
 use crate::{View, fx, glass};
 
+/// The layer and backdrop geometry shared by backdrop effects.
+#[derive(Clone, Copy)]
+pub struct EffectFrame<'a> {
+    /// The layer's shape in local coordinates.
+    pub shape: &'a Outline,
+    /// Pixels behind the layer, padded beyond its bounds.
+    pub back: &'a Pixmap,
+    /// Backdrop padding in pixels on each side.
+    pub pad: u32,
+    /// Layer dimensions in pixels.
+    pub size: (u32, u32),
+    /// Local-to-layer pixel transform.
+    pub xf: Affine,
+    /// Device pixels per document unit.
+    pub scale: f64,
+}
+
 /// One isolated surface of a render, and how it will be composited onto the surface below.
 #[derive(Clone, Copy)]
 pub struct Under<'a> {
@@ -33,6 +50,8 @@ pub struct Under<'a> {
     /// The surface started as a copy of `pix` there and goes back in its place through `clip`
     /// (a clipping frame's children: clipping doesn't isolate them), instead of over it.
     pub replaces: bool,
+    /// `pix` shows the page around the image being rendered, past its edges, and not the layers drawn there.
+    pub around: bool,
     /// The surface under `pix`, if `pix` is itself an isolated surface.
     pub below: Option<&'a Under<'a>>,
 }
@@ -40,7 +59,7 @@ pub struct Under<'a> {
 impl<'a> Under<'a> {
     /// A surface drawn at `at` onto `pix` (itself over `below`), as is.
     pub fn new(pix: &'a Pixmap, at: (i32, i32), below: Option<&'a Under<'a>>) -> Self {
-        Under { pix, at, opacity: 1.0, blend: figz_color::BlendMode::Normal, clip: None, replaces: false, below }
+        Under { pix, at, opacity: 1.0, blend: figz_color::BlendMode::Normal, clip: None, replaces: false, around: false, below }
     }
 }
 
@@ -64,6 +83,40 @@ fn clip_at(p: &mut Pixmap, m: &Mask, x: i32, y: i32) {
 /// far, over everything under it.
 pub fn backdrop(pix: &Pixmap, under: Option<&Under>, x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
     onto(copy_rect(pix, x, y, w, h)?, under, x, y)
+}
+
+/// Continue `back`, the [`backdrop`] at `(x, y)` of `pix`, past the edges of the render as it is along them (nothing is
+/// drawn there): what a mask's background blur and glass read, so that they mask at those edges as they do further in.
+pub(crate) fn extend_edges(back: &mut Pixmap, pix: &Pixmap, under: Option<&Under>, x: i32, y: i32) {
+    // The lowest surface layers are drawn on is the whole render.
+    let (mut root, mut at, mut next) = (pix, (i64::from(x), i64::from(y)), under);
+    while let Some(u) = next.filter(|u| !u.around) {
+        (root, at, next) = (u.pix, (at.0 + i64::from(u.at.0), at.1 + i64::from(u.at.1)), u.below);
+    }
+    // Where it lies on `back`.
+    let span = |at: i64, len: u32, size: u32| {
+        let (a, b) = ((-at).max(0), (i64::from(len) - at).min(i64::from(size)));
+        (a < b).then_some((a as usize, b as usize))
+    };
+    let (w, h) = (back.width(), back.height());
+    let (Some((x0, x1)), Some((y0, y1))) = (span(at.0, root.width(), w), span(at.1, root.height(), h)) else { return };
+    let (w, h) = (w as usize, h as usize);
+    if (x0, x1, y0, y1) == (0, w, 0, h) {
+        return;
+    }
+    let px = back.data_mut();
+    for row in px.chunks_exact_mut(w * 4).take(y1).skip(y0) {
+        for c in 0..x0 {
+            row.copy_within(x0 * 4..x0 * 4 + 4, c * 4);
+        }
+        for c in x1..w {
+            row.copy_within(x1 * 4 - 4..x1 * 4, c * 4);
+        }
+    }
+    for r in (0..y0).chain(y1..h) {
+        let from = r.clamp(y0, y1 - 1) * w * 4;
+        px.copy_within(from..from + w * 4, r * w * 4);
+    }
 }
 
 /// The `w` × `h` pixels of `pix` at `(x, y)` (transparent past its edges).
@@ -100,6 +153,22 @@ pub(crate) fn replace(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, clip: Opti
     fx::overlap_rows(dst, at, src, |dp, sp, r, c0| {
         let Some((m, (mx, my))) = clip else { return dp.copy_from_slice(sp) };
         let (mw, mh, my) = (i64::from(m.width()), i64::from(m.height()), r + i64::from(my));
+        // Most rows of a clip lie wholly inside it (or outside): copied (or kept) in one piece.
+        let cols = (dp.len() / 4) as i64;
+        let first = c0 + i64::from(mx);
+        if my >= 0
+            && my < mh
+            && first >= 0
+            && first + cols <= mw
+            && let Some(row) = m.data().get((my * mw + first) as usize..(my * mw + first + cols) as usize)
+        {
+            if row.iter().all(|k| *k == 255) {
+                return dp.copy_from_slice(sp);
+            }
+            if row.iter().all(|k| *k == 0) {
+                return;
+            }
+        }
         for (c, (d, s)) in (c0..).zip(dp.chunks_exact_mut(4).zip(sp.chunks_exact(4))) {
             let mx = c + i64::from(mx);
             let k = if mx >= 0 && my >= 0 && mx < mw && my < mh { u32::from(m.data().get((my * mw + mx) as usize).copied().unwrap_or(0)) } else { 0 };
@@ -124,8 +193,8 @@ pub fn pad(n: &Node, scale: f64) -> u32 {
 /// A node's backdrop effects (background blurs and glass, in list order) for its `w` × `h` layer,
 /// from `back`: its backdrop around the layer, `pad` pixels more each way. `shape` maps through
 /// `xf` (local → layer pixels) at `scale` device pixels per unit. `None` when nothing shows.
-#[allow(clippy::too_many_arguments)]
-pub fn effects(n: &Node, shape: &Outline, back: &Pixmap, pad: u32, w: u32, h: u32, xf: Affine, scale: f64) -> Option<Pixmap> {
+pub fn effects(n: &Node, frame: EffectFrame<'_>) -> Option<Pixmap> {
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale } = frame;
     let pad_i = i32::try_from(pad).ok()?;
     let mut out: Option<Pixmap> = None;
     let mut cov: Option<Pixmap> = None;
@@ -143,7 +212,7 @@ pub fn effects(n: &Node, shape: &Outline, back: &Pixmap, pad: u32, w: u32, h: u3
                 fx::mask_by(&mut l, cov.as_ref()?, false);
                 l
             }
-            EffectKind::Glass(g) => glass::glass(g, shape, back, pad, w, h, xf, scale)?,
+            EffectKind::Glass(g) => glass::glass(g, frame, glass::RoundedRect::of(n))?,
             _ => continue,
         };
         match out.as_mut() {
@@ -155,8 +224,8 @@ pub fn effects(n: &Node, shape: &Outline, back: &Pixmap, pad: u32, w: u32, h: u3
 }
 
 /// Hide node `id` and everything painted after it (later siblings up its ancestry, the later
-/// `roots` and the strokes its ancestors paint over their children): what is left is its backdrop
-/// on the page made of `roots` (in z-order).
+/// `roots`, and the strokes and shadows its ancestors paint after their children): what is left is
+/// its backdrop on the page made of `roots` (in z-order).
 pub fn hide_above(doc: &mut Document, id: NodeId, roots: &[NodeId]) {
     let mut hide: Vec<NodeId> = vec![id];
     let mut cur = id;
@@ -167,10 +236,21 @@ pub fn hide_above(doc: &mut Document, id: NodeId, roots: &[NodeId]) {
         }
         let Some(parent) = doc.node(cur).and_then(|n| n.parent) else { break };
         if let Some(p) = doc.node(parent) {
-            hide.extend(p.paint_order().skip_while(|c| *c != cur).skip(1));
+            // By mask runs: a mask lies under what it masks in a reversed auto layout too.
+            let drawn = doc.paint_runs(p).into_iter().flatten().filter_map(|i| p.children.get(i).copied());
+            hide.extend(drawn.skip_while(|c| *c != cur).skip(1));
         }
+        let shadows_first = doc.node(parent).is_some_and(|p| crate::draw::shadows_first(doc, p));
         if let Some(pn) = doc.node_mut(parent) {
-            pn.strokes.clear();
+            if !pn.strokes_under_children() {
+                pn.strokes.clear();
+            }
+            let group = matches!(pn.kind, NodeKind::Group);
+            pn.effects.retain(|e| match e.kind {
+                EffectKind::InnerShadow(_) => !group,
+                EffectKind::DropShadow(_) => shadows_first,
+                _ => true,
+            });
         }
         cur = parent;
     }
@@ -188,7 +268,8 @@ pub fn render_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View)
     let mut beneath = doc.clone();
     hide_above(&mut beneath, id, roots);
     let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
-    crate::render_nodes_into(&beneath, roots, view, &mut pix);
+    // The page's own layers, not the exported layer's: they count their depth from the roots.
+    crate::draw::at_layer_depth(0, || crate::render_nodes_into(&beneath, roots, view, &mut pix));
     Some(pix)
 }
 
@@ -228,7 +309,79 @@ pub fn effects_beneath(doc: &Document, roots: &[NodeId], id: NodeId, view: &View
         let (ox, oy) = around.origin;
         keep_inside(&mut back, Rect::new((k.x0 - ox) * s, (k.y0 - oy) * s, (k.x1 - ox) * s, (k.y1 - oy) * s));
     }
-    effects(n, &shape, &back, pad, view.width, view.height, view.transform() * doc.world_transform(id), view.scale)
+    effects(
+        n,
+        EffectFrame {
+            shape: &shape,
+            back: &back,
+            pad,
+            size: (view.width, view.height),
+            xf: view.transform() * doc.world_transform(id),
+            scale: view.scale,
+        },
+    )
+}
+
+/// Node `id` drawn by itself into `view` with all its effects, its backdrop effects in it too:
+/// they read what lies under it from a render of `roots` beneath it ([`render_beneath`]), as the
+/// canvas reads its own pixels, so the layer effects drawn after them (a shader) work on them as
+/// on the canvas. Only the layer's pixels are in the result, with its opacity but not its blend
+/// mode: an export places it over its own drawing of what lies under it. Nothing lies outside
+/// `keep` (page coordinates), when given. `in_mask`: as for [`crate::render_alone`].
+pub fn render_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>, in_mask: bool) -> Option<Pixmap> {
+    let mut tmp = doc.clone();
+    let n = tmp.node_mut(id)?;
+    (n.is_mask, n.blend) = (false, figz_color::BlendMode::Normal);
+    over_backdrop(doc, roots, id, view, keep, |under| {
+        let mut pix = Pixmap::new(view.width.clamp(1, 16_384), view.height.clamp(1, 16_384))?;
+        crate::nodes_into(&tmp, &[id], view, &mut pix, crate::Live::default(), Some(under), in_mask);
+        Some(pix)
+    })
+}
+
+/// The pixels mask `id` masks with in `view`, as on the canvas, reading what lies under it as [`render_with_backdrop`] does.
+pub fn mask_with_backdrop(doc: &Document, roots: &[NodeId], id: NodeId, view: &View, keep: Option<Rect>) -> Option<Pixmap> {
+    let size = (view.width.clamp(1, 16_384), view.height.clamp(1, 16_384));
+    let xf = view.transform() * crate::parent_transform(doc, id);
+    over_backdrop(doc, roots, id, view, keep, |under| {
+        crate::with_ctx(doc, view, crate::Live::default(), Some(under), true, |ctx| {
+            crate::draw::mask_pixels(ctx, doc.node(id)?, size, xf, crate::layer_depth())
+        })
+    })
+}
+
+/// `draw` node `id` into `view` over what lies under it when `roots` are drawn (see [`render_with_backdrop`]).
+fn over_backdrop(
+    doc: &Document,
+    roots: &[NodeId],
+    id: NodeId,
+    view: &View,
+    keep: Option<Rect>,
+    draw: impl FnOnce(&Under) -> Option<Pixmap>,
+) -> Option<Pixmap> {
+    // The layers in it read what lies under it too.
+    let reading = |i: &NodeId| doc.node(*i).filter(|n| n.visible && has_effects(n)).map(|n| pad(n, view.scale));
+    let pad = doc.subtree(id).iter().filter_map(reading).max().unwrap_or(0);
+    let p = f64::from(pad) / view.scale.max(1e-9);
+    let around = View {
+        origin: (view.origin.0 - p, view.origin.1 - p),
+        scale: view.scale,
+        width: view.width.saturating_add(pad * 2),
+        height: view.height.saturating_add(pad * 2),
+    };
+    let mut back = render_beneath(doc, roots, id, &around)?;
+    // The layer's top-left pixel is `pad` pixels into what lies beneath.
+    let pad = i32::try_from(pad).ok()?;
+    let mut at = (pad, pad);
+    if let Some(k) = keep {
+        // Cut to the pixels whose middle is inside: the render ends there (see [`extend_edges`]).
+        let px = |v: f64, from: f64, len: u32| ((v - from) * view.scale - 0.5).ceil().clamp(0.0, f64::from(len)) as i32;
+        let ((ox, oy), (w, h)) = (around.origin, (back.width(), back.height()));
+        let (x0, y0, x1, y1) = (px(k.x0, ox, w), px(k.y0, oy, h), px(k.x1, ox, w), px(k.y1, oy, h));
+        back = back.clone_rect(tiny_skia::IntRect::from_ltrb(x0, y0, x1, y1)?)?;
+        at = (pad - x0, pad - y0);
+    }
+    draw(&Under::new(&back, at, None))
 }
 
 /// Clear the pixels of `p` outside `r` (pixel coordinates).
